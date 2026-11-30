@@ -84,16 +84,21 @@ type SignalsReceiver struct {
 	log              Logger
 	pep              embeddedPEP
 	addSubjects      bool
-	subjectCalls     []subjectCall
-	subjectMu        sync.Mutex
-	subjectError     string
-	pepArmed         bool
-	pepStream        string
-	pepStreamSaved   bool
+	// trackMu makes Track's and forget's index change, the check for the
+	// person's other sessions and the queued Add or Remove Subject one
+	// step, so a sign-in and a sign-out of the same person cannot leave
+	// the queue's last word wrong.
+	trackMu        sync.Mutex
+	subjectCalls   []subjectCall
+	subjectMu      sync.Mutex
+	subjectError   string
+	pepArmed       bool
+	pepStream      string
+	pepStreamSaved bool
 
 	mu       sync.Mutex
 	config   map[string]any
-	Stream   map[string]any
+	stream   map[string]any
 	keys     []map[string]any
 	keysAt   time.Time
 	ack      []string
@@ -179,10 +184,25 @@ func AddSubjectsSetting(ssf map[string]any) (bool, error) {
 }
 
 // SetAddSubjects chooses whether sign-in and sign-out send Add Subject and
-// Remove Subject. On unless set false.
+// Remove Subject. On unless set false. Call it before Start and before the
+// first Track; it is not safe to change while requests are served.
 func (r *SignalsReceiver) SetAddSubjects(on bool) *SignalsReceiver {
 	r.addSubjects = on
 	return r
+}
+
+// Stream is a copy of the stream Start found or created, or nil before it.
+func (r *SignalsReceiver) Stream() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stream == nil {
+		return nil
+	}
+	copied := make(map[string]any, len(r.stream))
+	for key, value := range r.stream {
+		copied[key] = value
+	}
+	return copied
 }
 
 // SessionIndex is the index Track writes.
@@ -203,6 +223,8 @@ func (r *SignalsReceiver) EventsRequested() []string {
 // Track remembers a local session so a later event can end it.
 func (r *SignalsReceiver) Track(localID string, login *SamlLogin, expiresAt *time.Time) {
 	record := TrackedFrom(localID, login, r.subjectAttribute, expiresAt)
+	r.trackMu.Lock()
+	defer r.trackMu.Unlock()
 	r.index.Add(record)
 	if !r.addSubjects {
 		return
@@ -392,7 +414,7 @@ func (r *SignalsReceiver) Start() error {
 		return err
 	}
 	r.mu.Lock()
-	r.Stream = stream
+	r.stream = stream
 	r.mu.Unlock()
 	r.reportStreamAtStart()
 	delivery, _ := stream["delivery"].(map[string]any)
@@ -478,7 +500,7 @@ func (r *SignalsReceiver) PollOnce() (bool, error) {
 func (r *SignalsReceiver) pollNow() (bool, error) {
 	r.sendSubjectCalls()
 	r.mu.Lock()
-	delivery, _ := r.Stream["delivery"].(map[string]any)
+	delivery, _ := r.stream["delivery"].(map[string]any)
 	url := stringOf(delivery["endpoint_url"])
 	ack := r.ack
 	r.ack = nil
@@ -565,7 +587,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	}
 	r.mu.Lock()
 	issuer := stringOf(r.config["issuer"])
-	want := r.Stream["aud"]
+	want := r.stream["aud"]
 	r.mu.Unlock()
 	if stringOf(payload["iss"]) != issuer {
 		return errCode("validation", fmt.Sprintf("the SET was issued by %s, not %s", stringOf(payload["iss"]), issuer))
@@ -691,7 +713,7 @@ func (r *SignalsReceiver) Verify(state string) error {
 	if r.config != nil {
 		endpoint = stringOf(r.config["verification_endpoint"])
 	}
-	streamID := stringOf(r.Stream["stream_id"])
+	streamID := stringOf(r.stream["stream_id"])
 	r.mu.Unlock()
 	if endpoint == "" {
 		return errCode("ssf", "the transmitter publishes no verification_endpoint")
@@ -789,13 +811,16 @@ func (r *SignalsReceiver) withRequestedEvents(found map[string]any, endpoint str
 }
 
 func (r *SignalsReceiver) reportStreamAtStart() {
-	if r.pep == nil || r.Stream == nil {
+	r.mu.Lock()
+	stream := r.stream
+	r.mu.Unlock()
+	if r.pep == nil || stream == nil {
 		return
 	}
 	state := pepStreamRequested
-	if present, carries := arrayCarriesPolicy(r.Stream["events_delivered"]); present {
+	if present, carries := arrayCarriesPolicy(stream["events_delivered"]); present {
 		state = streamState(carries)
-	} else if present, carries := arrayCarriesPolicy(r.Stream["events_requested"]); present {
+	} else if present, carries := arrayCarriesPolicy(stream["events_requested"]); present {
 		state = streamState(carries)
 	}
 	r.pepStream = state
@@ -849,6 +874,8 @@ func (r *SignalsReceiver) queueApplicationSubject() {
 }
 
 func (r *SignalsReceiver) forget(localID string) {
+	r.trackMu.Lock()
+	defer r.trackMu.Unlock()
 	record := r.index.Take(localID)
 	if record == nil || !r.addSubjects {
 		return
@@ -879,8 +906,8 @@ func (r *SignalsReceiver) queueSubject(add bool, kind, value string) {
 func (r *SignalsReceiver) sendSubjectCalls() {
 	r.mu.Lock()
 	streamID := ""
-	if r.Stream != nil {
-		streamID = stringOf(r.Stream["stream_id"])
+	if r.stream != nil {
+		streamID = stringOf(r.stream["stream_id"])
 	}
 	addEndpoint := ""
 	removeEndpoint := ""

@@ -322,8 +322,8 @@ func TestSharedSignals(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiver.Stop()
-		if stub.created != 1 || stringOf(receiver.Stream["stream_id"]) != "s1" {
-			t.Fatalf("created %d stream %v", stub.created, receiver.Stream)
+		if stub.created != 1 || stringOf(receiver.Stream()["stream_id"]) != "s1" {
+			t.Fatalf("created %d stream %v", stub.created, receiver.Stream())
 		}
 		receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
 		receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
@@ -379,8 +379,8 @@ func TestSharedSignals(t *testing.T) {
 			t.Fatal(err)
 		}
 		again.Stop()
-		if stub.created != 1 || stringOf(again.Stream["stream_id"]) != "s1" {
-			t.Fatalf("reused created %d %v", stub.created, again.Stream["stream_id"])
+		if stub.created != 1 || stringOf(again.Stream()["stream_id"]) != "s1" {
+			t.Fatalf("reused created %d %v", stub.created, again.Stream()["stream_id"])
 		}
 		_ = j1
 	})

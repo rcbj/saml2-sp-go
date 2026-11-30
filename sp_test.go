@@ -28,14 +28,14 @@ func TestRefusesAConfigurationWithoutAKeyOrWithAnotherCertificate(t *testing.T) 
 
 func TestReadsTheIdentityProviderFromItsMetadata(t *testing.T) {
 	sp := mustSP(t, nil, "")
-	if sp.Idp.EntityID != idpEntity {
-		t.Fatalf("entity %s", sp.Idp.EntityID)
+	if sp.Idp().EntityID != idpEntity {
+		t.Fatalf("entity %s", sp.Idp().EntityID)
 	}
-	if sp.Idp.SSO["redirect"] != ssoURL {
-		t.Fatalf("sso %s", sp.Idp.SSO["redirect"])
+	if sp.Idp().SSO["redirect"] != ssoURL {
+		t.Fatalf("sso %s", sp.Idp().SSO["redirect"])
 	}
-	if len(sp.Idp.Certs) != 1 {
-		t.Fatalf("certs %d", len(sp.Idp.Certs))
+	if len(sp.Idp().Certs) != 1 {
+		t.Fatalf("certs %d", len(sp.Idp().Certs))
 	}
 }
 
@@ -94,8 +94,8 @@ func TestRecordsSignalsFalseAndStillResolvesTheSamlFields(t *testing.T) {
 	if !sp.Config.WantAssertionsSigned || !sp.Config.WantAssertionsEncrypted || sp.Config.AllowUnsolicited || sp.Config.ClockSkewMS != 60000 {
 		t.Fatalf("%+v", sp.Config)
 	}
-	if sp.Idp.EntityID != idpEntity {
-		t.Fatal(sp.Idp.EntityID)
+	if sp.Idp().EntityID != idpEntity {
+		t.Fatal(sp.Idp().EntityID)
 	}
 }
 

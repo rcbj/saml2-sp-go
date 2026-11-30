@@ -85,8 +85,8 @@ func (sp *ServiceProvider) startPep() error {
 		return nil
 	}
 	entity := ""
-	if sp.Idp != nil {
-		entity = sp.Idp.EntityID
+	if meta := sp.Idp(); meta != nil {
+		entity = meta.EntityID
 	}
 	cfg, err := new(pep.PepConfig).FromMap(section, entity, sp.Config.EntityID)
 	if err != nil {
