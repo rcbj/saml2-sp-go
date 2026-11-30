@@ -48,9 +48,21 @@ The demo writes an ALFA policy onto the application's own fine-grained authoriza
 
 If the application's entry restricts its Shared Signals streams with `ssfAllowedEvents`, add `urn:iya:sts:secevent:event-type:pep-policies-changed`. The install script adds it only when the application already restricts events.
 
-## Build
+## Build: the PEP is optional, and pinned
 
-`go.mod` requires `github.com/rcbj/iya-pep-go`. The Dockerfile's test stage and its demo build stage both run `go mod download` after copying `go.mod` and `go.sum`, and before copying sources. The base image stays `golang:1.27`. There is no local `replace`. Do not run the Go toolchain on the host.
+**The PEP is compiled only with the `iyapep` build tag**, the Go counterpart of the Rust library's optional `pep` feature:
+
+```bash
+go build -tags iyapep ./...      # with the embedded PEP
+go build ./...                   # without: nothing links iya-pep-go
+```
+
+- **Without the tag** this library does not import `github.com/rcbj/iya-pep-go`, so an application that does not want the PEP does not link it (`go list -deps` names no `iya-pep-go` package). `ServiceProvider.Pep`, `Decide`, `DecideSession`, `SignalsReceiver.SetPep` and `StatusMap` exist only with the tag. A configuration with a `pep` section is refused when it is loaded, never ignored, because ignoring it would leave the pages it guards unguarded: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`.
+- **One `-tags iyapep` enables it in every rcbj Go library at once**, since a Go build tag is not scoped to a module.
+- **The module is pinned to one commit.** `go.mod` names a pseudo-version, which is a commit, never a branch; `go.sum` holds its hash. There is no local `replace`. To move it: `GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@<commit>`.
+- **The images include it.** The Dockerfile's test stage and its demo build stage run `go mod download` before copying sources. The test stage runs `go test ./...` and then `go test -tags iyapep ./...`, and the demo binary is built with the tag. The base image stays `golang:1.27`. Do not run the Go toolchain on the host.
+
+The `pep` section is read with `pep.PepConfig.FromMap`, which takes the section as this library holds it (`map[string]any`), and the subject is handed over the same way (`pep.Subject.UserOf`).
 
 A `pep` section is off only when it is absent or JSON null. A section that names no `mode` is `local`.
 
@@ -146,7 +158,7 @@ If the stream id is not known yet, the queued calls stay queued.
 
 In the console the PEP is under Protocols, XACML, Remote PEPs.
 
-To rotate the key, certify the new key and replace the file. The PEP reads the file again when it changes.
+To rotate the key, certify the new key with `issue-pep-credential` (add `revokePrevious: true` to retire the old one) and replace the file. The PEP reads it again within 30 seconds, or at once on `sp.Pep().ReloadKey()`. The tokens bound to the old key are dropped.
 
 In `local` mode each decision becomes an audit row. In `central` mode iya-sts records its own.
 
@@ -164,6 +176,7 @@ The one-time password that opens an issued Shared Signals client key is not prin
 
 | What you see | Likely cause |
 |---|---|
+| The configuration is refused: `this build has no embedded PEP` | The binary was built without `-tags iyapep`. Rebuild with the tag, or remove the `pep` section. |
 | Unavailable, and the PEP is not registered | The account has no binding, or it is bound to another application. Repeat the certify-and-bind step with this `entityId`. |
 | Unavailable, and the problem names the token endpoint | The key is not certified for this account, or the account is not in `remote-peps`. |
 | Unavailable, `no policy is held yet` | The first pull has not succeeded. |
@@ -175,7 +188,7 @@ The one-time password that opens an issued Shared Signals client key is not prin
 
 ## Testing
 
-`docker build --target test .` runs `go test ./...` in `golang:1.27`. The PEP tests use a loopback PDP and a loopback transmitter. They do not skip. A port drawn as 3000, 8081, or 18481–18495 is closed and another port is tried. The suite does not print secrets.
+`docker build --target test .` runs `go test ./...` and `go test -tags iyapep ./...` in `golang:1.27`. The build without the tag holds that a `pep` section is refused (`pep_off_test.go`). The PEP tests use a loopback PDP and a loopback transmitter. They do not skip. A port drawn as 3000, 8081, or 18481–18495 is closed and another port is tried. The suite does not print secrets.
 
 The local-mode test holds the policies down until `Create` has returned, so the first decision is Unavailable, then serves one root policy that permits `read` and denies `write`. No evaluation is posted. `pdpUrl` is omitted so the loaded entityID, pointed at that stub, is the default. Two further tests refuse a PEP key that is the SP key or `ssf.clientKey` before anything is dialed.
 
@@ -194,3 +207,10 @@ docker compose up --build
 ```
 
 `--dry-run` lists the calls and prints no secret. Run the script again against the same iya-sts to switch mode: the account and the key are kept, and the PEP is bound again. Rebuild after the script writes the `pep` section, because the image copies `demo/saml.json`. Compose mounts `demo/generated`, which holds the PEP's key and the receiver's key. `.dockerignore` admits only `demo/generated/idp-ca.pem` from that directory.
+
+## See also
+
+- [`iya-pep-go`'s README](https://github.com/rcbj/iya-pep-go#readme): the package's own API and every configuration member, with its range.
+- iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html), *An embedded PEP's application*: the service's side of the binding, registration and the scoped pull.
+- iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.
+- The Rust library's [remote PEP page](https://github.com/rcbj/saml2-sp-rust/blob/develop/docs/remote-pep.md), the reference this one follows.

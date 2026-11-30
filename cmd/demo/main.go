@@ -24,7 +24,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rcbj/iya-pep-go"
 	"github.com/rcbj/saml2-sp-go"
 )
 
@@ -306,7 +305,7 @@ func startReceiver(sp *saml.ServiceProvider) {
 		fmt.Println("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session")
 		return nil
 	})
-	built.SetPep(sp.Pep())
+	attachPep(built, sp)
 	if ssf, ok := readFile()["ssf"].(map[string]any); ok {
 		on, err := saml.AddSubjectsSetting(ssf)
 		if err != nil {
@@ -456,7 +455,7 @@ func page(w http.ResponseWriter, r *http.Request) {
 	if _, ok := readFile()["pep"].(map[string]any); ok {
 		state := map[string]any{"running": false, "lastError": problem}
 		if sp != nil && problem == "" {
-			state = saml.StatusMap(sp.Pep())
+			state = pepStatusOf(sp)
 		}
 		body += pepPanel(state)
 	}
@@ -659,44 +658,8 @@ func protect(w http.ResponseWriter, r *http.Request, resourceType, resourceID st
 			http.StatusForbidden)
 		return
 	}
-	access := pep.Access{}.Of(action, resourceType, resourceID)
-	var decision pep.Decision
-	if receiver != nil {
-		decision = sp.DecideSession(receiver.SessionIndex(), cookieValue(r, "sid"), current.login, access)
-	} else if sp.Pep() == nil {
-		decision = pep.Unavailable("no pep section is configured")
-	} else {
-		decision = sp.Decide(current.login, access)
-	}
-	title, body := decisionBody(action, resourceType, resourceID, decision)
-	writePage(w, title, body, decision.HTTPStatus())
-}
-
-func decisionBody(action, resourceType, resourceID string, decision pep.Decision) (string, string) {
-	kind := decision.Kind()
-	why := html.EscapeString(decision.Why())
-	if resourceType == "attribute-protected" {
-		note := `<p><small>The policy permits read on attribute-protected when attr1 is abc123. ` +
-			`The PEP asked the PIP; the value is not in the assertion.</small></p>`
-		if kind == pep.KindPermit {
-			return "Attribute-protected",
-				`<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>` + note
-		}
-		if kind == pep.KindDeny {
-			return "Forbidden", `<h1>Not allowed</h1><p class="problem">The PEP denied it: ` + why + `</p>` + note
-		}
-		return "Forbidden", `<h1>No decision</h1><p class="problem">The PEP could not decide: ` + why + `</p>`
-	}
-	shown := html.EscapeString(resourceID)
-	act := html.EscapeString(action)
-	if kind == pep.KindPermit {
-		return "Order " + resourceID, `<h1>Order ` + shown + `</h1><p>The PEP permitted <code>` + act + `</code>.</p>`
-	}
-	if kind == pep.KindDeny {
-		return "Forbidden", `<h1>Not allowed</h1><p class="problem">The PEP denied <code>` + act +
-			`</code> on order ` + shown + `: ` + why + `</p>`
-	}
-	return "Forbidden", `<h1>No decision</h1><p class="problem">The PEP could not decide.</p>`
+	title, body, status := decideAccess(sp, receiver, cookieValue(r, "sid"), current.login, action, resourceType, resourceID)
+	writePage(w, title, body, status)
 }
 
 func pepStatus(w http.ResponseWriter, r *http.Request) {
@@ -727,7 +690,7 @@ func pepStatusMap() map[string]any {
 		}
 		return map[string]any{"running": false, "lastError": text}
 	}
-	return saml.StatusMap(sp.Pep())
+	return pepStatusOf(sp)
 }
 
 func pepPanel(state map[string]any) string {

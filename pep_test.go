@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+//go:build iyapep
+
 package saml
 
 import (
@@ -530,7 +532,7 @@ func TestSubjectPropertiesAndTheSessionGate(t *testing.T) {
 	if login.Username() != "from-username" {
 		t.Fatal(login.Username())
 	}
-	subject := subjectOf(login)
+	subject := mustSubject(t, login)
 	if subject.ID != "from-username" {
 		t.Fatal(subject.ID)
 	}
@@ -560,11 +562,11 @@ func TestSubjectPropertiesAndTheSessionGate(t *testing.T) {
 		t.Fatal("friendly name")
 	}
 	login.AuthnInstant = time.Time{}
-	if subjectOf(login).Properties.Has("auth_time") {
+	if mustSubject(t, login).Properties.Has("auth_time") {
 		t.Fatal("zero instant")
 	}
 	login.AuthnInstant = time.Unix(0, 0).UTC()
-	if subjectOf(login).Properties.Has("auth_time") {
+	if mustSubject(t, login).Properties.Has("auth_time") {
 		t.Fatal("epoch")
 	}
 	if pep.Permit(nil, nil).HTTPStatus() != 200 {
@@ -611,5 +613,31 @@ func TestSubjectPropertiesAndTheSessionGate(t *testing.T) {
 	if _, err := AddSubjectsSetting(map[string]any{"addSubjects": "no"}); err == nil ||
 		!strings.Contains(err.Error(), "ssf.addSubjects must be true or false") {
 		t.Fatal(err)
+	}
+}
+
+func mustSubject(t *testing.T, login *SamlLogin) pep.Subject {
+	t.Helper()
+	subject, err := subjectOf(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return subject
+}
+
+// pep_hook.go keeps the event type and the stream states as strings so that
+// a build without the tag does not import the package; they must be its.
+func TestHookConstantsAreThePackages(t *testing.T) {
+	if policiesChangedEvent != pep.PoliciesChangedEvent {
+		t.Fatal(policiesChangedEvent)
+	}
+	for mine, theirs := range map[string]pep.EventStream{
+		pepStreamRequested: pep.EventStreamRequested,
+		pepStreamExcluded:  pep.EventStreamExcluded,
+		pepStreamDown:      pep.EventStreamDown,
+	} {
+		if mine != string(theirs) {
+			t.Fatal(mine, theirs)
+		}
 	}
 }

@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+//go:build iyapep
+
 package saml
 
 import (
-	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -12,33 +13,9 @@ import (
 	"github.com/rcbj/iya-pep-go"
 )
 
-// Username attributes, in order. The Microsoft claim is AD FS.
-var usernameAttributes = []string{
-	"username",
-	"preferred_username",
-	"urn:oid:0.9.2342.19200300.100.1.1",
-	"uid",
-	"http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
-}
-
 var amrAttributes = []string{
 	"amr",
 	"http://schemas.microsoft.com/claims/authnmethodsreferences",
-}
-
-// Username is the first non-empty username attribute, or empty.
-func (l *SamlLogin) Username() string {
-	if l == nil {
-		return ""
-	}
-	for _, name := range usernameAttributes {
-		for _, value := range l.Attributes[name] {
-			if value != "" {
-				return value
-			}
-		}
-	}
-	return ""
 }
 
 func pepDetail(err error) string {
@@ -60,12 +37,44 @@ func sameThumbprint(pemText, thumbprint string) bool {
 	return ok && got == thumbprint
 }
 
-func wantsEvents(embedded *pep.Pep) bool {
-	if embedded == nil || embedded.Config() == nil {
+// pepGuard is iya-pep-go's PEP as embeddedPEP (pep_hook.go).
+type pepGuard struct{ p *pep.Pep }
+
+// guardOf is nil, not a nil *pepGuard, for no PEP.
+func guardOf(embedded *pep.Pep) embeddedPEP {
+	if embedded == nil {
+		return nil
+	}
+	return &pepGuard{p: embedded}
+}
+
+func (g *pepGuard) Stop() { g.p.Stop() }
+
+func (g *pepGuard) sharesKey(pemText string) bool {
+	return sameThumbprint(pemText, g.p.KeyThumbprint())
+}
+
+func (g *pepGuard) wantsEvents() bool {
+	cfg := g.p.Config()
+	if cfg == nil {
 		return false
 	}
-	cfg := embedded.Config()
-	return strings.HasSuffix(cfg.Mode.AsString(), "local") || cfg.PermitCacheMS > 0
+	return cfg.Mode == pep.ModeLocal || cfg.PermitCacheMS > 0
+}
+
+func (g *pepGuard) application() string {
+	cfg := g.p.Config()
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Application
+}
+
+func (g *pepGuard) onPolicyEvent(payload map[string]any) { g.p.OnPolicyEventMap(payload) }
+
+func (g *pepGuard) setEventStream(state string) {
+	stream := pep.EventStream(state)
+	g.p.SetEventStream(&stream)
 }
 
 // startPep builds and starts the embedded PEP once the IdP entityID is known.
@@ -75,19 +84,11 @@ func (sp *ServiceProvider) startPep() error {
 	if len(section) == 0 {
 		return nil
 	}
-	raw, err := json.Marshal(section)
-	if err != nil {
-		return errCause("config", "pep must be an object", err)
-	}
-	obj, ok := pep.ParseObject(string(raw))
-	if !ok {
-		return errCode("config", "pep must be an object")
-	}
 	entity := ""
 	if sp.Idp != nil {
 		entity = sp.Idp.EntityID
 	}
-	cfg, err := (&pep.PepConfig{}).FromJSON(obj, entity, sp.Config.EntityID)
+	cfg, err := new(pep.PepConfig).FromMap(section, entity, sp.Config.EntityID)
 	if err != nil {
 		detail := pepDetail(err)
 		if _, present := section["pdpUrl"]; !present && strings.HasPrefix(detail, "pep.pdpUrl") {
@@ -113,35 +114,43 @@ func (sp *ServiceProvider) startPep() error {
 		embedded.Stop()
 		return errCode("config", pepDetail(err))
 	}
-	sp.pep = embedded
+	sp.pep = &pepGuard{p: embedded}
 	return nil
 }
 
 // Pep is the embedded PEP when the configuration has a pep section.
 func (sp *ServiceProvider) Pep() *pep.Pep {
-	if sp == nil {
+	if sp == nil || sp.pep == nil {
 		return nil
 	}
-	return sp.pep
+	guard, ok := sp.pep.(*pepGuard)
+	if !ok {
+		return nil
+	}
+	return guard.p
 }
 
-// StopPep stops the embedded PEP. It is safe when none was started.
-func (sp *ServiceProvider) StopPep() {
-	if sp == nil || sp.pep == nil {
-		return
-	}
-	sp.pep.Stop()
+// SetPep attaches the embedded PEP to the receiver. Policy events are wired
+// when Start runs, and only when the PEP wants them.
+func (r *SignalsReceiver) SetPep(embedded *pep.Pep) *SignalsReceiver {
+	r.pep = guardOf(embedded)
+	return r
 }
 
 // Decide is one access for a validated sign-in. No section means Unavailable.
 func (sp *ServiceProvider) Decide(login *SamlLogin, access pep.Access) pep.Decision {
-	if sp == nil || sp.pep == nil {
+	embedded := sp.Pep()
+	if embedded == nil {
 		return pep.Unavailable("no pep section is configured")
 	}
 	if login == nil {
 		login = &SamlLogin{}
 	}
-	return sp.pep.Decide(subjectOf(login), access)
+	subject, err := subjectOf(login)
+	if err != nil {
+		return pep.Unavailable("the sign-in's attributes cannot be sent: " + err.Error())
+	}
+	return embedded.Decide(subject, access)
 }
 
 // DecideSession is Decide for localID. A session that ended is denied
@@ -155,27 +164,28 @@ func (sp *ServiceProvider) DecideSession(
 	return sp.Decide(login, access)
 }
 
-func subjectOf(login *SamlLogin) pep.Subject {
+func subjectOf(login *SamlLogin) (pep.Subject, error) {
 	subjectID := login.Username()
 	if subjectID == "" {
 		subjectID = login.NameID
 	}
-	properties := pep.NewObject()
+	properties := map[string]any{}
 	names := make([]string, 0, len(login.Attributes))
-	for name := range login.Attributes {
+	for name, values := range login.Attributes {
 		names = append(names, name)
+		properties[name] = attributeValue(values)
 	}
+	// In name order, so that when two attributes share a friendly name the
+	// same one wins every time.
 	sort.Strings(names)
 	for _, name := range names {
-		properties.Set(name, attributeNode(login.Attributes[name]))
-	}
-	for _, name := range names {
+		values := login.Attributes[name]
 		label := ""
 		if login.AttributeFriendlyNames != nil {
 			label = login.AttributeFriendlyNames[name]
 		}
-		if label != "" && !properties.Has(label) {
-			properties.Set(label, attributeNode(login.Attributes[name]))
+		if _, taken := properties[label]; label != "" && !taken {
+			properties[label] = attributeValue(values)
 		}
 	}
 	for _, name := range amrAttributes {
@@ -183,34 +193,24 @@ func subjectOf(login *SamlLogin) pep.Subject {
 		if !ok {
 			continue
 		}
-		nodes := make([]pep.Node, 0, len(values))
-		for _, value := range values {
-			nodes = append(nodes, pep.StringNode(value))
-		}
-		properties.Set("amr", pep.ArrayNode(nodes))
+		properties["amr"] = append([]string{}, values...)
 		break
 	}
 	if login.AuthnContextClassRef != "" {
-		properties.Set("acr", pep.StringNode(login.AuthnContextClassRef))
+		properties["acr"] = login.AuthnContextClassRef
 	}
 	if !login.AuthnInstant.IsZero() && login.AuthnInstant.Unix() > 0 {
-		properties.Set("auth_time", pep.IntNode(login.AuthnInstant.Unix()))
+		properties["auth_time"] = login.AuthnInstant.Unix()
 	}
-	return pep.Subject{}.User(subjectID, properties)
+	return pep.Subject{}.UserOf(subjectID, properties)
 }
 
-func attributeNode(values []string) pep.Node {
-	if len(values) == 0 {
-		return pep.ArrayNode(nil)
-	}
+// attributeValue is one value as a string and several (or none) as a list.
+func attributeValue(values []string) any {
 	if len(values) == 1 {
-		return pep.StringNode(values[0])
+		return values[0]
 	}
-	nodes := make([]pep.Node, len(values))
-	for i, value := range values {
-		nodes[i] = pep.StringNode(value)
-	}
-	return pep.ArrayNode(nodes)
+	return append([]string{}, values...)
 }
 
 // StatusMap is pep.Status for a health page. It holds no secret.
