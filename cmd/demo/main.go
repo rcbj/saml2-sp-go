@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rcbj/iya-pep-go"
 	"github.com/rcbj/saml2-sp-go"
 )
 
@@ -83,6 +84,9 @@ func main() {
 	<-stop
 	if receiver != nil {
 		receiver.Stop()
+	}
+	if spValue != nil {
+		spValue.StopPep()
 	}
 	_ = server.Close()
 }
@@ -248,7 +252,13 @@ func startReceiver(sp *saml.ServiceProvider) {
 	if ssfTransmitter == "" || receiver != nil {
 		return
 	}
-	tls := &saml.TLSOptions{Cert: sp.Config.CertificatePEM, Key: sp.Config.PrivateKeyPEM}
+	cert := sp.Config.CertificatePEM
+	key := sp.Config.PrivateKeyPEM
+	if sp.Config.SsfClientCertificate != "" && sp.Config.SsfClientKey != "" {
+		cert = sp.Config.SsfClientCertificate
+		key = sp.Config.SsfClientKey
+	}
+	tls := &saml.TLSOptions{Cert: cert, Key: key}
 	if sp.Config.IdpCA != "" {
 		tls.CA = sp.Config.IdpCA
 	}
@@ -296,6 +306,15 @@ func startReceiver(sp *saml.ServiceProvider) {
 		fmt.Println("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session")
 		return nil
 	})
+	built.SetPep(sp.Pep())
+	if ssf, ok := readFile()["ssf"].(map[string]any); ok {
+		on, err := saml.AddSubjectsSetting(ssf)
+		if err != nil {
+			receiverState = "not running: " + err.Error()
+			return
+		}
+		built.SetAddSubjects(on)
+	}
 	receiver = built
 	go func() {
 		if err := built.Start(); err != nil {
@@ -324,6 +343,21 @@ func route(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/live-status" && r.Method == http.MethodGet {
 		liveStatus(w)
+		return
+	}
+	if r.URL.Path == "/attribute-protected" {
+		protect(w, r, "attribute-protected", "attr1")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/orders/") {
+		id := strings.TrimPrefix(r.URL.Path, "/orders/")
+		if id != "" && !strings.Contains(id, "/") {
+			protect(w, r, "order", id)
+			return
+		}
+	}
+	if r.URL.Path == "/pep-status" && r.Method == http.MethodGet {
+		pepStatus(w, r)
 		return
 	}
 	switch r.URL.Path {
@@ -378,17 +412,23 @@ func liveStatus(w http.ResponseWriter) {
 			continue
 		}
 		signedIn = true
-		if subject == nil && item.login.NameID != "" {
-			subject = item.login.NameID
+		if subject == nil {
+			if name := displayName(item.login); name != "" {
+				subject = name
+			}
 		}
 	}
 	sessionsMu.Unlock()
 	eventsMu.Lock()
 	list := append([]seen{}, events...)
 	eventsMu.Unlock()
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"signedIn": signedIn, "subject": subject, "receiver": receiverState, "events": list,
-	})
+	}
+	if _, ok := readFile()["pep"].(map[string]any); ok {
+		payload["pep"] = pepStatusMap()
+	}
+	body, _ := json.Marshal(payload)
 	w.Header().Set("content-type", "application/json")
 	w.Header().Set("cache-control", "no-store")
 	_, _ = w.Write(body)
@@ -408,10 +448,17 @@ func page(w http.ResponseWriter, r *http.Request) {
 	}
 	body += `<p>Shared Signals: ` + html.EscapeString(receiverState) + `</p>`
 	if current != nil {
-		body += `<p>Signed in as <strong>` + html.EscapeString(current.login.NameID) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>`
+		body += `<p>Signed in as <strong>` + html.EscapeString(displayName(current.login)) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>`
 		body += `<form method="post" action="/logout"><button type="submit">Log out</button></form>`
 	} else if problem == "" {
 		body += `<p><a href="/login">Sign in</a></p>`
+	}
+	if _, ok := readFile()["pep"].(map[string]any); ok {
+		state := map[string]any{"running": false, "lastError": problem}
+		if sp != nil && problem == "" {
+			state = saml.StatusMap(sp.Pep())
+		}
+		body += pepPanel(state)
 	}
 	writePage(w, "saml2-sp", body, http.StatusOK)
 }
@@ -583,8 +630,126 @@ func random(n int) []byte {
 	return buf
 }
 
+func displayName(login *saml.SamlLogin) string {
+	if login == nil {
+		return ""
+	}
+	if name := login.Username(); name != "" {
+		return name
+	}
+	return login.NameID
+}
+
+func protect(w http.ResponseWriter, r *http.Request, resourceType, resourceID string) {
+	action := "write"
+	if r.Method == http.MethodGet {
+		action = "read"
+	}
+	current := currentSession(r)
+	if current == nil {
+		writePage(w, "Sign in first",
+			`<h1>Sign in first</h1><p><a class="button primary" href="/login">Sign in</a></p>`,
+			http.StatusUnauthorized)
+		return
+	}
+	sp, err := provider()
+	if err != nil || sp == nil {
+		writePage(w, "Forbidden",
+			`<h1>No decision</h1><p class="problem">No decision could be asked for: the service provider is not configured</p>`,
+			http.StatusForbidden)
+		return
+	}
+	access := pep.Access{}.Of(action, resourceType, resourceID)
+	var decision pep.Decision
+	if receiver != nil {
+		decision = sp.DecideSession(receiver.SessionIndex(), cookieValue(r, "sid"), current.login, access)
+	} else if sp.Pep() == nil {
+		decision = pep.Unavailable("no pep section is configured")
+	} else {
+		decision = sp.Decide(current.login, access)
+	}
+	title, body := decisionBody(action, resourceType, resourceID, decision)
+	writePage(w, title, body, decision.HTTPStatus())
+}
+
+func decisionBody(action, resourceType, resourceID string, decision pep.Decision) (string, string) {
+	kind := decision.Kind()
+	why := html.EscapeString(decision.Why())
+	if resourceType == "attribute-protected" {
+		note := `<p><small>The policy permits read on attribute-protected when attr1 is abc123. ` +
+			`The PEP asked the PIP; the value is not in the assertion.</small></p>`
+		if kind == pep.KindPermit {
+			return "Attribute-protected",
+				`<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>` + note
+		}
+		if kind == pep.KindDeny {
+			return "Forbidden", `<h1>Not allowed</h1><p class="problem">The PEP denied it: ` + why + `</p>` + note
+		}
+		return "Forbidden", `<h1>No decision</h1><p class="problem">The PEP could not decide: ` + why + `</p>`
+	}
+	shown := html.EscapeString(resourceID)
+	act := html.EscapeString(action)
+	if kind == pep.KindPermit {
+		return "Order " + resourceID, `<h1>Order ` + shown + `</h1><p>The PEP permitted <code>` + act + `</code>.</p>`
+	}
+	if kind == pep.KindDeny {
+		return "Forbidden", `<h1>Not allowed</h1><p class="problem">The PEP denied <code>` + act +
+			`</code> on order ` + shown + `: ` + why + `</p>`
+	}
+	return "Forbidden", `<h1>No decision</h1><p class="problem">The PEP could not decide.</p>`
+}
+
+func pepStatus(w http.ResponseWriter, r *http.Request) {
+	if currentSession(r) == nil {
+		w.Header().Set("content-type", "application/json")
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"signedIn":false}`)
+		return
+	}
+	raw, _ := json.Marshal(map[string]any{"pep": pepStatusMap()})
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("cache-control", "no-store")
+	_, _ = w.Write(raw)
+}
+
+// pepStatusMap is the embedded PEP's status. It calls the service provider
+// only when the file has a pep object, and it holds no secret.
+func pepStatusMap() map[string]any {
+	if _, ok := readFile()["pep"].(map[string]any); !ok {
+		return map[string]any{}
+	}
+	sp, err := provider()
+	if err != nil || sp == nil {
+		text := "the service provider is not configured"
+		if err != nil {
+			text = err.Error()
+		}
+		return map[string]any{"running": false, "lastError": text}
+	}
+	return saml.StatusMap(sp.Pep())
+}
+
+func pepPanel(state map[string]any) string {
+	keys := []string{"name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount", "lastError"}
+	rows := ""
+	for _, key := range keys {
+		rows += `<tr><th>` + html.EscapeString(key) + `</th><td>` + html.EscapeString(fmt.Sprint(state[key])) + `</td></tr>`
+	}
+	return `<details class="card" id="pep-state" open><summary><h2>Policy enforcement</h2></summary>` +
+		`<table class="facts">` + rows + `</table>` +
+		`<p><a href="/attribute-protected">Attribute-protected</a> · <a href="/orders/42">Order 42</a></p></details>`
+}
+
 func writePage(w http.ResponseWriter, title, body string, status int) {
+	nav := `<header><nav class="site-nav" aria-label="Demo pages">` +
+		`<a href="/">Demo home</a>` +
+		`<a href="/attribute-protected">Attribute-protected</a>` +
+		`<a href="/orders/42">Order 42</a>` +
+		`</nav></header>`
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = io.WriteString(w, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"+html.EscapeString(title)+"</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body>"+body+"</body></html>")
+	_, _ = io.WriteString(w, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"+
+		html.EscapeString(title)+`</title><link rel="stylesheet" href="/styles.css"></head><body>`+
+		nav+`<main>`+body+`</main></body></html>`)
 }

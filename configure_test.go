@@ -34,14 +34,30 @@ with_ssf = folder / "saml-ssf.json"
 with_ssf.write_text(json.dumps({**raw, "ssf": {"transmitter": "https://localhost:8081"}}))
 files = mod.files_of(str(with_ssf))
 assert files.ssf_transmitter == "https://localhost:8081", files.ssf_transmitter
-calls = mod.ssf_calls(files, "https://localhost:8081", "PEM")
+calls = mod.ssf_calls(files, "https://localhost:8081")
 paths = [call["path"].replace("https://localhost:8081/admin-api", "") for call in calls]
-assert paths == ["/applications/add", "/roles/add-member", "/tls/trust/add", "/applications/add-certificate"], paths
+assert paths == ["/applications/add", "/roles/add-member"], paths
 assert calls[0]["body"] == {"application": "http://localhost:3000/saml/metadata", "attribute": "oauthAllowedScope", "value": "ssf.manage"}
 assert calls[1]["body"] == {"role": "SSF_MANAGE", "kind": "application", "member": "http://localhost:3000/saml/metadata"}
-assert any(call["path"].endswith("/applications/add-certificate") for call in mod.plan_for(files, "https://localhost:8081", "", "x"))
+planned = mod.plan_for(files, "https://localhost:8081", "", "x")
+assert any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in planned), planned
+assert not any(call["path"].endswith("/applications/add-certificate") for call in planned), planned
 plain = mod.files_of(str(folder / "saml.json"))
-assert not any(call["path"].endswith("/applications/add-certificate") for call in mod.plan_for(plain, "https://localhost:8081", "", "x"))
+plain_plan = mod.plan_for(plain, "https://localhost:8081", "", "x")
+assert not any(call["path"].endswith("/applications/add-certificate") for call in plain_plan)
+assert not any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in plain_plan)
+lines = mod.pep_plan(files, "https://localhost:8081", "pep-saml-demo", "local")
+assert any("issue-pep-credential" in line for line in lines), lines
+assert any("subject.acr" in line and "urn:example:acr" in line for line in lines), lines
+key = folder / "pep-key.pem"
+mod.make_pep_key(key)
+csr = mod.pep_csr(key, "pep-saml-demo")
+csr_path = folder / "pep.csr"
+csr_path.write_text(csr)
+import subprocess
+subject = subprocess.check_output(["openssl", "req", "-in", str(csr_path), "-noout", "-subject"], text=True)
+assert "pep-saml-demo" in subject, subject
+assert "localhost" not in subject.lower(), subject
 off = folder / "saml-signals-off.json"
 off.write_text(json.dumps({**raw, "signals": False, "ssf": {"transmitter": "https://localhost:8081"}}))
 files = mod.files_of(str(off))

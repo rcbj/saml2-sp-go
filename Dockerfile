@@ -12,6 +12,9 @@ WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in
 # demo/generated does not retest anything.
 COPY go.mod go.sum ./
+# github.com/rcbj/iya-pep-go is required before the sources are copied, so a
+# source change does not fetch it again. The demo stage below does the same.
+RUN go mod download
 COPY *.go ./
 COPY cmd cmd
 COPY scripts scripts
@@ -26,6 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY go.mod go.sum ./
+RUN go mod download
 COPY *.go ./
 COPY cmd cmd
 RUN go build -o /usr/local/bin/saml2-sp ./cmd/saml2-sp && go build -o /usr/local/bin/saml-demo ./cmd/demo
