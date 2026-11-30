@@ -23,7 +23,10 @@ COPY cmd cmd
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json
 COPY demo/public demo/public
-RUN go test ./... && go test -tags iyapep ./...
+# -race: the TestConcurrency tests (concurrency_test.go,
+# cmd/demo/concurrency_test.go) rely on the race detector, with and without
+# the tag.
+RUN go test -race ./... && go test -race -tags iyapep ./...
 
 FROM golang:1.27
 # python3 and openssl run scripts/configure_iya_sts.py inside this image:

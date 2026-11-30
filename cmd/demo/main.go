@@ -39,15 +39,18 @@ var (
 	signalsOff     bool
 	ssfTransmitter string
 	ssfPollMS      int
-	receiver       *saml.SignalsReceiver
-	receiverState  = "not configured (no ssf block in the configuration file)"
-	spOnce         sync.Once
-	spValue        *saml.ServiceProvider
-	spErr          error
-	sessionsMu     sync.Mutex
-	sessions       = map[string]*held{}
-	eventsMu       sync.Mutex
-	events         []seen
+	// receiverMu guards receiver and receiverState: the receiver starts on
+	// its own goroutine while requests read both.
+	receiverMu    sync.Mutex
+	receiver      *saml.SignalsReceiver
+	receiverState = "not configured (no ssf block in the configuration file)"
+	spOnce        sync.Once
+	spValue       *saml.ServiceProvider
+	spErr         error
+	sessionsMu    sync.Mutex
+	sessions      = map[string]*held{}
+	eventsMu      sync.Mutex
+	events        []seen
 )
 
 const sessionRevoked = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
@@ -81,8 +84,8 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	if receiver != nil {
-		receiver.Stop()
+	if current := currentReceiver(); current != nil {
+		current.Stop()
 	}
 	if spValue != nil {
 		spValue.StopPep()
@@ -243,12 +246,53 @@ func provider() (*saml.ServiceProvider, error) {
 	return spValue, spErr
 }
 
+// currentReceiver is the running receiver, or nil.
+func currentReceiver() *saml.SignalsReceiver {
+	receiverMu.Lock()
+	defer receiverMu.Unlock()
+	return receiver
+}
+
+// receiverStatus is what the pages say about Shared Signals.
+func receiverStatus() string {
+	receiverMu.Lock()
+	defer receiverMu.Unlock()
+	return receiverState
+}
+
+func setReceiverState(state string) {
+	receiverMu.Lock()
+	receiverState = state
+	receiverMu.Unlock()
+}
+
+// endSessionsOf ends the local sessions whose person or email is the
+// event's subject, and no one else's, and answers their ids.
+func endSessionsOf(subject map[string]string) []string {
+	person := subject["person"]
+	email := strings.ToLower(subject["email"])
+	if person == "" && email == "" {
+		return nil
+	}
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	var ended []string
+	for sid, item := range sessions {
+		record := saml.TrackedFrom(sid, item.login, "", nil)
+		if (person != "" && record.Person == person) || (email != "" && strings.ToLower(record.Email) == email) {
+			delete(sessions, sid)
+			ended = append(ended, sid)
+		}
+	}
+	return ended
+}
+
 func startReceiver(sp *saml.ServiceProvider) {
 	if sp.Config.Signals != nil && !*sp.Config.Signals {
-		receiverState = "not configured (signals are off)"
+		setReceiverState("not configured (signals are off)")
 		return
 	}
-	if ssfTransmitter == "" || receiver != nil {
+	if ssfTransmitter == "" || currentReceiver() != nil {
 		return
 	}
 	cert := sp.Config.CertificatePEM
@@ -277,7 +321,7 @@ func startReceiver(sp *saml.ServiceProvider) {
 		},
 	})
 	if err != nil {
-		receiverState = "not running: " + err.Error()
+		setReceiverState("not running: " + err.Error())
 		return
 	}
 	built.On("*", func(event *saml.SignalEvent) error {
@@ -286,45 +330,45 @@ func startReceiver(sp *saml.ServiceProvider) {
 		eventsMu.Unlock()
 		// The assertion SessionIndex may be the assertion id rather than the
 		// sign-on session the CAEP event names, so nothing matched. This demo
-		// then ends its one local session. Demo code, not the library.
+		// then ends the sessions of the person the event names, and only
+		// theirs. Every signed-in user still sees every event. Demo code,
+		// not the library.
 		if event.Type != sessionRevoked || event.Ended {
 			return nil
 		}
-		sessionsMu.Lock()
-		if len(sessions) != 1 {
-			sessionsMu.Unlock()
-			return nil
+		ended := endSessionsOf(event.Subject)
+		for _, sid := range ended {
+			built.Untrack(sid)
 		}
-		var sid string
-		for id := range sessions {
-			sid = id
+		if len(ended) > 0 {
+			fmt.Printf("ssf: the assertion SessionIndex is not the CAEP session id; ended %d session(s) of the named person\n", len(ended))
 		}
-		delete(sessions, sid)
-		sessionsMu.Unlock()
-		built.Untrack(sid)
-		fmt.Println("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session")
 		return nil
 	})
 	attachPep(built, sp)
 	if ssf, ok := readFile()["ssf"].(map[string]any); ok {
 		on, err := saml.AddSubjectsSetting(ssf)
 		if err != nil {
-			receiverState = "not running: " + err.Error()
+			setReceiverState("not running: " + err.Error())
 			return
 		}
 		built.SetAddSubjects(on)
 	}
+	receiverMu.Lock()
 	receiver = built
+	receiverMu.Unlock()
 	go func() {
 		if err := built.Start(); err != nil {
-			receiverState = "not running: " + err.Error()
 			fmt.Printf("ssf: the receiver did not start: %s\n", err.Error())
+			receiverMu.Lock()
+			receiverState = "not running: " + err.Error()
 			if receiver == built {
 				receiver = nil
 			}
+			receiverMu.Unlock()
 			return
 		}
-		receiverState = fmt.Sprintf("polling stream %s at %s", stringOf(built.Stream["stream_id"]), ssfTransmitter)
+		setReceiverState(fmt.Sprintf("polling stream %s at %s", stringOf(built.Stream()["stream_id"]), ssfTransmitter))
 	}()
 }
 
@@ -341,7 +385,7 @@ func route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/live-status" && r.Method == http.MethodGet {
-		liveStatus(w)
+		liveStatus(w, r)
 		return
 	}
 	if r.URL.Path == "/attribute-protected" {
@@ -399,30 +443,23 @@ func route(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-// liveStatus answers the live test: signed in or not, the subject, the
-// receiver state, and each accepted event's type and jti. Never an assertion.
-func liveStatus(w http.ResponseWriter) {
-	now := time.Now()
+// liveStatus answers the live test: whether the CALLER is signed in, their
+// subject, the receiver state, and each accepted event's type and jti.
+// Never an assertion, and never another user's session.
+func liveStatus(w http.ResponseWriter, r *http.Request) {
 	signedIn := false
 	var subject any
-	sessionsMu.Lock()
-	for _, item := range sessions {
-		if now.After(item.expires) {
-			continue
-		}
+	if current := currentSession(r); current != nil {
 		signedIn = true
-		if subject == nil {
-			if name := displayName(item.login); name != "" {
-				subject = name
-			}
+		if name := displayName(current.login); name != "" {
+			subject = name
 		}
 	}
-	sessionsMu.Unlock()
 	eventsMu.Lock()
 	list := append([]seen{}, events...)
 	eventsMu.Unlock()
 	payload := map[string]any{
-		"signedIn": signedIn, "subject": subject, "receiver": receiverState, "events": list,
+		"signedIn": signedIn, "subject": subject, "receiver": receiverStatus(), "events": list,
 	}
 	if _, ok := readFile()["pep"].(map[string]any); ok {
 		payload["pep"] = pepStatusMap()
@@ -445,7 +482,7 @@ func page(w http.ResponseWriter, r *http.Request) {
 	if problem != "" && current == nil {
 		body += `<p class="problem">` + html.EscapeString(problem) + `</p>`
 	}
-	body += `<p>Shared Signals: ` + html.EscapeString(receiverState) + `</p>`
+	body += `<p>Shared Signals: ` + html.EscapeString(receiverStatus()) + `</p>`
 	if current != nil {
 		body += `<p>Signed in as <strong>` + html.EscapeString(displayName(current.login)) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>`
 		body += `<form method="post" action="/logout"><button type="submit">Log out</button></form>`
@@ -528,8 +565,8 @@ func acs(w http.ResponseWriter, r *http.Request) {
 	sessionsMu.Lock()
 	sessions[sid] = &held{login: login, expires: until}
 	sessionsMu.Unlock()
-	if receiver != nil {
-		receiver.Track(sid, login, &until)
+	if current := currentReceiver(); current != nil {
+		current.Track(sid, login, &until)
 	}
 	fmt.Printf("signed in %s by %s (assertion %s)\n", login.NameID, login.Binding, login.AssertionID)
 	http.SetCookie(w, clear)
@@ -542,8 +579,8 @@ func logout(w http.ResponseWriter, r *http.Request) {
 		sessionsMu.Lock()
 		delete(sessions, sid)
 		sessionsMu.Unlock()
-		if receiver != nil {
-			receiver.Untrack(sid)
+		if current := currentReceiver(); current != nil {
+			current.Untrack(sid)
 		}
 	}
 	http.SetCookie(w, makeCookie("sid", "", "/", 0, "Lax"))
@@ -658,7 +695,7 @@ func protect(w http.ResponseWriter, r *http.Request, resourceType, resourceID st
 			http.StatusForbidden)
 		return
 	}
-	title, body, status := decideAccess(sp, receiver, cookieValue(r, "sid"), current.login, action, resourceType, resourceID)
+	title, body, status := decideAccess(sp, currentReceiver(), cookieValue(r, "sid"), current.login, action, resourceType, resourceID)
 	writePage(w, title, body, status)
 }
 

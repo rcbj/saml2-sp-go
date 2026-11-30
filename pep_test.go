@@ -443,7 +443,7 @@ func TestStreamPatchAddsThePolicyEventAndTheApplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(receiver.Stop)
-	delivery, _ := receiver.Stream["delivery"].(map[string]any)
+	delivery, _ := receiver.Stream()["delivery"].(map[string]any)
 	if stringOf(delivery["endpoint_url"]) == "" {
 		t.Fatal("the patch dropped the poll endpoint")
 	}
