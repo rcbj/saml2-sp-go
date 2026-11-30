@@ -14,13 +14,16 @@ WORKDIR /src
 COPY go.mod go.sum ./
 # github.com/rcbj/iya-pep-go is required before the sources are copied, so a
 # source change does not fetch it again. The demo stage below does the same.
+# The embedded PEP is optional, compiled only with the iyapep build tag, so
+# the suite runs twice: without the tag (a pep section is refused and nothing
+# links iya-pep-go) and with it (the PEP tests, none skipped).
 RUN go mod download
 COPY *.go ./
 COPY cmd cmd
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json
 COPY demo/public demo/public
-RUN go test ./...
+RUN go test ./... && go test -tags iyapep ./...
 
 FROM golang:1.27
 # python3 and openssl run scripts/configure_iya_sts.py inside this image:
@@ -32,7 +35,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
 COPY cmd cmd
-RUN go build -o /usr/local/bin/saml2-sp ./cmd/saml2-sp && go build -o /usr/local/bin/saml-demo ./cmd/demo
+# The demo carries the embedded PEP.
+RUN go build -o /usr/local/bin/saml2-sp ./cmd/saml2-sp && go build -tags iyapep -o /usr/local/bin/saml-demo ./cmd/demo
 # demo/ comes after the build, so a new trust chain does not rebuild the
 # binaries. .dockerignore admits one file of demo/generated: idp-ca.pem, the
 # iya-sts listener CA trust chain scripts/configure_iya_sts.py writes where

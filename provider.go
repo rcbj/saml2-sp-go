@@ -9,8 +9,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/rcbj/iya-pep-go"
 )
 
 // LoginOptions selects how an AuthnRequest is built. A nil RelayState is omitted.
@@ -41,7 +39,7 @@ type ServiceProvider struct {
 	Config *Config
 	Idp    *IdpMetadata
 	replay *MemoryReplayCache
-	pep    *pep.Pep
+	pep    embeddedPEP
 }
 
 // Create resolves config and loads the identity provider's metadata.

@@ -9,8 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/rcbj/iya-pep-go"
 )
 
 const pollMethod = "urn:ietf:rfc:8936"
@@ -84,13 +82,13 @@ type SignalsReceiver struct {
 	pollInterval     time.Duration
 	maxEvents        int
 	log              Logger
-	pep              *pep.Pep
+	pep              embeddedPEP
 	addSubjects      bool
 	subjectCalls     []subjectCall
 	subjectMu        sync.Mutex
 	subjectError     string
 	pepArmed         bool
-	pepStream        pep.EventStream
+	pepStream        string
 	pepStreamSaved   bool
 
 	mu       sync.Mutex
@@ -178,13 +176,6 @@ func AddSubjectsSetting(ssf map[string]any) (bool, error) {
 		return false, errCode("config", "ssf.addSubjects must be true or false")
 	}
 	return flag, nil
-}
-
-// SetPep attaches the embedded PEP. Policy events are wired when Start runs,
-// and only when the PEP wants them.
-func (r *SignalsReceiver) SetPep(embedded *pep.Pep) *SignalsReceiver {
-	r.pep = embedded
-	return r
 }
 
 // SetAddSubjects chooses whether sign-in and sign-out send Add Subject and
@@ -432,7 +423,7 @@ func (r *SignalsReceiver) Stop() {
 	}
 	r.sched.Unlock()
 	r.wg.Wait()
-	r.setPepStream(pep.EventStreamDown)
+	r.setPepStream(pepStreamDown)
 }
 
 func (r *SignalsReceiver) iteration() {
@@ -514,7 +505,7 @@ func (r *SignalsReceiver) pollNow() (bool, error) {
 		}
 		r.errs = merged
 		r.mu.Unlock()
-		r.setPepStream(pep.EventStreamDown)
+		r.setPepStream(pepStreamDown)
 		if err != nil {
 			return false, err
 		}
@@ -723,16 +714,16 @@ func (r *SignalsReceiver) armPep() error {
 	if r.pepArmed || r.pep == nil {
 		return nil
 	}
-	if r.tls != nil && r.tls.Key != "" && sameThumbprint(r.tls.Key, r.pep.KeyThumbprint()) {
+	if r.tls != nil && r.tls.Key != "" && r.pep.sharesKey(r.tls.Key) {
 		return errCode("config", "the receiver's TLS client key (ssf.clientKey, or the SP's "+
 			"privateKey it falls back to) is pep.assertionKey; the PEP needs a key of its own")
 	}
-	if !wantsEvents(r.pep) {
+	if !r.pep.wantsEvents() {
 		r.pep = nil
 		r.pepArmed = true
 		return nil
 	}
-	eventType := pep.PoliciesChangedEvent
+	eventType := policiesChangedEvent
 	found := false
 	for _, item := range r.eventsRequested {
 		if item == eventType {
@@ -744,17 +735,7 @@ func (r *SignalsReceiver) armPep() error {
 	}
 	bound := r.pep
 	r.On(eventType, func(event *SignalEvent) error {
-		raw, err := json.Marshal(event.Payload)
-		if err != nil {
-			r.log.Error("ssf: the PEP refused a policy event (the SET is still acknowledged): " + err.Error())
-			return nil
-		}
-		node, ok := pep.Load(string(raw))
-		if !ok {
-			r.log.Error("ssf: the PEP refused a policy event (the SET is still acknowledged): the payload is not JSON")
-			return nil
-		}
-		bound.OnPolicyEvent(node)
+		bound.onPolicyEvent(event.Payload)
 		return nil
 	})
 	r.pepArmed = true
@@ -811,7 +792,7 @@ func (r *SignalsReceiver) reportStreamAtStart() {
 	if r.pep == nil || r.Stream == nil {
 		return
 	}
-	state := pep.EventStreamRequested
+	state := pepStreamRequested
 	if present, carries := arrayCarriesPolicy(r.Stream["events_delivered"]); present {
 		state = streamState(carries)
 	} else if present, carries := arrayCarriesPolicy(r.Stream["events_requested"]); present {
@@ -822,11 +803,11 @@ func (r *SignalsReceiver) reportStreamAtStart() {
 	r.setPepStream(state)
 }
 
-func streamState(carries bool) pep.EventStream {
+func streamState(carries bool) string {
 	if carries {
-		return pep.EventStreamRequested
+		return pepStreamRequested
 	}
-	return pep.EventStreamExcluded
+	return pepStreamExcluded
 }
 
 func arrayCarriesPolicy(value any) (bool, bool) {
@@ -835,31 +816,30 @@ func arrayCarriesPolicy(value any) (bool, bool) {
 		return false, false
 	}
 	for _, item := range items {
-		if stringOf(item) == pep.PoliciesChangedEvent {
+		if stringOf(item) == policiesChangedEvent {
 			return true, true
 		}
 	}
 	return true, false
 }
 
-func (r *SignalsReceiver) setPepStream(state pep.EventStream) {
+func (r *SignalsReceiver) setPepStream(state string) {
 	if r.pep == nil {
 		return
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			r.log.Warn(fmt.Sprintf("ssf: the PEP was not told the stream is %s: %v", state.AsString(), recovered))
+			r.log.Warn(fmt.Sprintf("ssf: the PEP was not told the stream is %s: %v", state, recovered))
 		}
 	}()
-	value := state
-	r.pep.SetEventStream(&value)
+	r.pep.setEventStream(state)
 }
 
 func (r *SignalsReceiver) queueApplicationSubject() {
-	if !r.addSubjects || r.pep == nil || r.pep.Config() == nil {
+	if !r.addSubjects || r.pep == nil {
 		return
 	}
-	application := r.pep.Config().Application
+	application := r.pep.application()
 	if application == "" {
 		return
 	}
