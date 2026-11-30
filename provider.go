@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/rcbj/iya-pep-go"
 )
 
 // LoginOptions selects how an AuthnRequest is built. A nil RelayState is omitted.
@@ -39,6 +41,7 @@ type ServiceProvider struct {
 	Config *Config
 	Idp    *IdpMetadata
 	replay *MemoryReplayCache
+	pep    *pep.Pep
 }
 
 // Create resolves config and loads the identity provider's metadata.
@@ -52,6 +55,10 @@ func Create(config map[string]any, baseDir string, replay *MemoryReplayCache) (*
 		sp.replay = NewMemoryReplayCache(0)
 	}
 	if _, err := sp.RefreshMetadata(); err != nil {
+		return nil, err
+	}
+	if err := sp.startPep(); err != nil {
+		sp.StopPep()
 		return nil, err
 	}
 	return sp, nil
@@ -68,6 +75,10 @@ func FromFile(path string, overrides map[string]any, replay *MemoryReplayCache) 
 		sp.replay = NewMemoryReplayCache(0)
 	}
 	if _, err := sp.RefreshMetadata(); err != nil {
+		return nil, err
+	}
+	if err := sp.startPep(); err != nil {
+		sp.StopPep()
 		return nil, err
 	}
 	return sp, nil

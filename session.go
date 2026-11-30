@@ -89,6 +89,32 @@ func (s *MemorySessionIndex) Remove(localID string) {
 	s.dropLocked(localID)
 }
 
+// Contains reports a session that is present and not expired. It does not remove it.
+func (s *MemorySessionIndex) Contains(localID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.sessions[localID]
+	if !ok {
+		return false
+	}
+	if value.ExpiresAt != nil && value.ExpiresAt.UnixMilli() <= time.Now().UTC().UnixMilli() {
+		return false
+	}
+	return true
+}
+
+// Take removes a session even when it has expired.
+func (s *MemorySessionIndex) Take(localID string) *SessionRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.sessions[localID]
+	if !ok {
+		return nil
+	}
+	s.dropLocked(localID)
+	return &value
+}
+
 func (s *MemorySessionIndex) find(match func(SessionRecord) bool) []string {
 	now := time.Now().UTC().UnixMilli()
 	var out []string
