@@ -194,6 +194,8 @@ The local-mode test holds the policies down until `Create` has returned, so the 
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Ask for a verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 With a `pep` object, `GET /attribute-protected` asks the PEP for `read` on `attribute-protected`, which the installed policy permits when `attr1` is `abc123`. `GET /orders/42` asks for `read` on order `42`, which that policy permits when the sign-in carried an `acr`. Any other method is `write` and is denied. Signed out, both are 401 and link to `/login`. After a sign-in the status is `HTTPStatus()`: 200 on a Permit, 403 on a Deny and on Unavailable. If the service provider will not load, the page is 403 (`No decision could be asked for: the service provider is not configured`).
 
 The home page shows the username when the assertion carries one, and the NameID otherwise. `GET /live-status` uses that same name as `subject`. Every page's navigation links `/`, `/attribute-protected`, and `/orders/42`.
