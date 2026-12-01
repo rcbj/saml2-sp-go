@@ -198,7 +198,7 @@ func replaceOrigin(value, public string) string {
 		return value
 	}
 	parsed, err := url.Parse(value)
-	if err != nil {
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return value
 	}
 	parsed.Scheme = base.Scheme
