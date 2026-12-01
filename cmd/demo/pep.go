@@ -19,6 +19,13 @@ func attachPep(built *saml.SignalsReceiver, sp *saml.ServiceProvider) { built.Se
 
 func pepStatusOf(sp *saml.ServiceProvider) map[string]any { return saml.StatusMap(sp.Pep()) }
 
+func pepObject(sp *saml.ServiceProvider) any {
+	if sp == nil || sp.Pep() == nil {
+		return nil
+	}
+	return sp.Pep().Status()
+}
+
 // decideAccess asks the PEP and draws the answer: the page's title, its body
 // and the decision's HTTP status (200 for a Permit, 403 for anything else).
 func decideAccess(sp *saml.ServiceProvider, rcv *saml.SignalsReceiver, sid string, login *saml.SamlLogin,
