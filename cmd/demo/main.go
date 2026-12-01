@@ -403,6 +403,10 @@ func route(w http.ResponseWriter, r *http.Request) {
 		pepStatus(w, r)
 		return
 	}
+	if r.URL.Path == "/signals/verify" && r.Method == http.MethodPost {
+		verifySignals(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/styles.css":
 		http.ServeFile(w, r, "demo/public/styles.css")
@@ -482,21 +486,131 @@ func page(w http.ResponseWriter, r *http.Request) {
 	if problem != "" && current == nil {
 		body += `<p class="problem">` + html.EscapeString(problem) + `</p>`
 	}
-	body += `<p>Shared Signals: ` + html.EscapeString(receiverStatus()) + `</p>`
 	if current != nil {
-		body += `<p>Signed in as <strong>` + html.EscapeString(displayName(current.login)) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>`
-		body += `<form method="post" action="/logout"><button type="submit">Log out</button></form>`
-	} else if problem == "" {
-		body += `<p><a href="/login">Sign in</a></p>`
-	}
-	if _, ok := readFile()["pep"].(map[string]any); ok {
-		state := map[string]any{"running": false, "lastError": problem}
-		if sp != nil && problem == "" {
-			state = pepStatusOf(sp)
+		tab := r.URL.Query().Get("tab")
+		if tab != "events" && tab != "pep" {
+			tab = "identity"
 		}
-		body += pepPanel(state)
+		identity := `<p>Signed in as <strong>` + html.EscapeString(displayName(current.login)) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>` +
+			`<form method="post" action="/logout"><button type="submit">Log out</button></form>`
+		content := identity
+		if tab == "events" {
+			content = eventsPanel(r.URL.Query().Get("verify"))
+		} else if tab == "pep" {
+			content = samlPolicyPanel(sp, problem)
+		}
+		body += sectionTabs(tab) + `<div role="tabpanel" id="panel">` + content + `</div>`
+	} else {
+		body += `<p>Shared Signals: ` + html.EscapeString(receiverStatus()) + `</p>`
+		if problem == "" {
+			body += `<p><a href="/login">Sign in</a></p>`
+		}
+		if _, ok := readFile()["pep"].(map[string]any); ok {
+			body += pepPanel(samlPolicyState(sp, problem))
+		}
 	}
 	writePage(w, "saml2-sp", body, http.StatusOK)
+}
+
+func samlPolicyState(sp *saml.ServiceProvider, problem string) map[string]any {
+	state := map[string]any{"running": false, "lastError": problem}
+	if sp != nil && problem == "" {
+		state = pepStatusOf(sp)
+	}
+	return state
+}
+
+func samlPolicyPanel(sp *saml.ServiceProvider, problem string) string {
+	if _, ok := readFile()["pep"].(map[string]any); !ok {
+		return `<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>`
+	}
+	return pepPanel(samlPolicyState(sp, problem))
+}
+
+func sectionTabs(active string) string {
+	return `<nav class="page-tabs" role="tablist" aria-label="Sections">` +
+		tabLink("identity", "Identity", active) +
+		tabLink("events", "CAEP &amp; RISC events", active) +
+		tabLink("pep", "Policy enforcement", active) +
+		`</nav>`
+}
+
+func tabLink(id, label, active string) string {
+	selected := "false"
+	current := ""
+	if id == active {
+		selected = "true"
+		current = ` aria-current="page"`
+	}
+	return `<a class="page-tab" role="tab" href="/?tab=` + id + `" aria-selected="` + selected + `"` + current + `>` + label + `</a>`
+}
+
+func eventsPanel(verify string) string {
+	eventsMu.Lock()
+	list := append([]seen{}, events...)
+	eventsMu.Unlock()
+	notice := ""
+	switch verify {
+	case "sent":
+		notice = `<p class="notice">A verification event was requested; it appears below when the transmitter sends it.</p>`
+	case "refused":
+		notice = `<p class="problem">The transmitter refused the verification request.</p>`
+	}
+	items := ""
+	for i := len(list) - 1; i >= 0; i-- {
+		class := ""
+		if strings.Contains(strings.ToLower(list[i].Type), "verification") {
+			class = ` class="log-item"`
+		}
+		items += "<li" + class + "><p>" + html.EscapeString(list[i].Type) + "</p></li>"
+	}
+	if items == "" {
+		items = `<li class="empty">No CAEP or RISC event yet.</li>`
+	}
+	return notice + "<p><small>Shared Signals: " + html.EscapeString(receiverStatus()) + "</small></p>" +
+		`<form id="verify-form" method="post" action="/signals/verify"><button type="submit">Ask for a verification event</button></form>` +
+		`<ul class="log" id="log">` + items + `</ul>`
+}
+
+func verificationCount(list []seen) int {
+	count := 0
+	for _, event := range list {
+		if strings.Contains(strings.ToLower(event.Type), "verification") {
+			count++
+		}
+	}
+	return count
+}
+
+func verifySignals(w http.ResponseWriter, r *http.Request) {
+	if currentSession(r) == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	eventsMu.Lock()
+	before := verificationCount(events)
+	eventsMu.Unlock()
+	outcome := "refused"
+	if current := currentReceiver(); current != nil {
+		if err := current.Verify(fmt.Sprintf("demo-%d", time.Now().UnixNano())); err != nil {
+			fmt.Fprintf(os.Stderr, "ssf: verification request refused: %v\n", err)
+		} else {
+			outcome = "sent"
+		}
+	}
+	if outcome == "sent" {
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			eventsMu.Lock()
+			got := verificationCount(events)
+			eventsMu.Unlock()
+			if got > before {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	http.Redirect(w, r, "/?tab=events&verify="+outcome, http.StatusSeeOther)
 }
 
 func login(w http.ResponseWriter, r *http.Request) {
@@ -731,7 +845,7 @@ func pepStatusMap() map[string]any {
 }
 
 func pepPanel(state map[string]any) string {
-	keys := []string{"name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount", "lastError"}
+	keys := []string{"name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount", "decisions", "allowed", "refused", "lastError"}
 	rows := ""
 	for _, key := range keys {
 		rows += `<tr><th>` + html.EscapeString(key) + `</th><td>` + html.EscapeString(fmt.Sprint(state[key])) + `</td></tr>`

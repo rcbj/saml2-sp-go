@@ -52,6 +52,41 @@ func TestLiveStatusOmitsPepWithoutSection(t *testing.T) {
 	}
 }
 
+func TestVerificationRowsAreTheSignal(t *testing.T) {
+	eventsMu.Lock()
+	previous := events
+	events = []seen{
+		{Type: "https://schemas.openid.net/secevent/ssf/event-type/verification", JTI: "v"},
+		{Type: "https://schemas.openid.net/secevent/caep/event-type/session-revoked", JTI: "s"},
+	}
+	eventsMu.Unlock()
+	t.Cleanup(func() {
+		eventsMu.Lock()
+		events = previous
+		eventsMu.Unlock()
+	})
+	body := eventsPanel("sent")
+	if strings.Count(body, `class="log-item"`) != 1 || !strings.Contains(body, "Ask for a verification event") {
+		t.Fatal(body)
+	}
+	if strings.Contains(body, "verification event requested") {
+		t.Fatal(body)
+	}
+	tabs := sectionTabs("events")
+	if !strings.Contains(tabs, `role="tablist"`) || strings.Count(tabs, `role="tab"`) != 3 {
+		t.Fatal(tabs)
+	}
+}
+
+func TestVerifyRequiresASession(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/signals/verify", nil)
+	route(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+		t.Fatalf("%d %s", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
 func TestDisplayNamePrefersUsername(t *testing.T) {
 	login := &saml.SamlLogin{
 		NameID:     "nameid",
