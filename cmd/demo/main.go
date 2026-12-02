@@ -39,15 +39,18 @@ var (
 	signalsOff     bool
 	ssfTransmitter string
 	ssfPollMS      int
-	receiver       *saml.SignalsReceiver
-	receiverState  = "not configured (no ssf block in the configuration file)"
-	spOnce         sync.Once
-	spValue        *saml.ServiceProvider
-	spErr          error
-	sessionsMu     sync.Mutex
-	sessions       = map[string]*held{}
-	eventsMu       sync.Mutex
-	events         []seen
+	// receiverMu guards receiver and receiverState: the receiver starts on
+	// its own goroutine while requests read both.
+	receiverMu    sync.Mutex
+	receiver      *saml.SignalsReceiver
+	receiverState = "not configured (no ssf block in the configuration file)"
+	spOnce        sync.Once
+	spValue       *saml.ServiceProvider
+	spErr         error
+	sessionsMu    sync.Mutex
+	sessions      = map[string]*held{}
+	eventsMu      sync.Mutex
+	events        []seen
 )
 
 const sessionRevoked = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
@@ -81,8 +84,11 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	if receiver != nil {
-		receiver.Stop()
+	if current := currentReceiver(); current != nil {
+		current.Stop()
+	}
+	if spValue != nil {
+		spValue.StopPep()
 	}
 	_ = server.Close()
 }
@@ -192,7 +198,7 @@ func replaceOrigin(value, public string) string {
 		return value
 	}
 	parsed, err := url.Parse(value)
-	if err != nil {
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return value
 	}
 	parsed.Scheme = base.Scheme
@@ -240,15 +246,62 @@ func provider() (*saml.ServiceProvider, error) {
 	return spValue, spErr
 }
 
+// currentReceiver is the running receiver, or nil.
+func currentReceiver() *saml.SignalsReceiver {
+	receiverMu.Lock()
+	defer receiverMu.Unlock()
+	return receiver
+}
+
+// receiverStatus is what the pages say about Shared Signals.
+func receiverStatus() string {
+	receiverMu.Lock()
+	defer receiverMu.Unlock()
+	return receiverState
+}
+
+func setReceiverState(state string) {
+	receiverMu.Lock()
+	receiverState = state
+	receiverMu.Unlock()
+}
+
+// endSessionsOf ends the local sessions whose person or email is the
+// event's subject, and no one else's, and answers their ids.
+func endSessionsOf(subject map[string]string) []string {
+	person := subject["person"]
+	email := strings.ToLower(subject["email"])
+	if person == "" && email == "" {
+		return nil
+	}
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	var ended []string
+	for sid, item := range sessions {
+		record := saml.TrackedFrom(sid, item.login, "", nil)
+		if (person != "" && record.Person == person) || (email != "" && strings.ToLower(record.Email) == email) {
+			delete(sessions, sid)
+			ended = append(ended, sid)
+		}
+	}
+	return ended
+}
+
 func startReceiver(sp *saml.ServiceProvider) {
 	if sp.Config.Signals != nil && !*sp.Config.Signals {
-		receiverState = "not configured (signals are off)"
+		setReceiverState("not configured (signals are off)")
 		return
 	}
-	if ssfTransmitter == "" || receiver != nil {
+	if ssfTransmitter == "" || currentReceiver() != nil {
 		return
 	}
-	tls := &saml.TLSOptions{Cert: sp.Config.CertificatePEM, Key: sp.Config.PrivateKeyPEM}
+	cert := sp.Config.CertificatePEM
+	key := sp.Config.PrivateKeyPEM
+	if sp.Config.SsfClientCertificate != "" && sp.Config.SsfClientKey != "" {
+		cert = sp.Config.SsfClientCertificate
+		key = sp.Config.SsfClientKey
+	}
+	tls := &saml.TLSOptions{Cert: cert, Key: key}
 	if sp.Config.IdpCA != "" {
 		tls.CA = sp.Config.IdpCA
 	}
@@ -268,7 +321,7 @@ func startReceiver(sp *saml.ServiceProvider) {
 		},
 	})
 	if err != nil {
-		receiverState = "not running: " + err.Error()
+		setReceiverState("not running: " + err.Error())
 		return
 	}
 	built.On("*", func(event *saml.SignalEvent) error {
@@ -277,36 +330,45 @@ func startReceiver(sp *saml.ServiceProvider) {
 		eventsMu.Unlock()
 		// The assertion SessionIndex may be the assertion id rather than the
 		// sign-on session the CAEP event names, so nothing matched. This demo
-		// then ends its one local session. Demo code, not the library.
+		// then ends the sessions of the person the event names, and only
+		// theirs. Every signed-in user still sees every event. Demo code,
+		// not the library.
 		if event.Type != sessionRevoked || event.Ended {
 			return nil
 		}
-		sessionsMu.Lock()
-		if len(sessions) != 1 {
-			sessionsMu.Unlock()
-			return nil
+		ended := endSessionsOf(event.Subject)
+		for _, sid := range ended {
+			built.Untrack(sid)
 		}
-		var sid string
-		for id := range sessions {
-			sid = id
+		if len(ended) > 0 {
+			fmt.Printf("ssf: the assertion SessionIndex is not the CAEP session id; ended %d session(s) of the named person\n", len(ended))
 		}
-		delete(sessions, sid)
-		sessionsMu.Unlock()
-		built.Untrack(sid)
-		fmt.Println("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session")
 		return nil
 	})
+	attachPep(built, sp)
+	if ssf, ok := readFile()["ssf"].(map[string]any); ok {
+		on, err := saml.AddSubjectsSetting(ssf)
+		if err != nil {
+			setReceiverState("not running: " + err.Error())
+			return
+		}
+		built.SetAddSubjects(on)
+	}
+	receiverMu.Lock()
 	receiver = built
+	receiverMu.Unlock()
 	go func() {
 		if err := built.Start(); err != nil {
-			receiverState = "not running: " + err.Error()
 			fmt.Printf("ssf: the receiver did not start: %s\n", err.Error())
+			receiverMu.Lock()
+			receiverState = "not running: " + err.Error()
 			if receiver == built {
 				receiver = nil
 			}
+			receiverMu.Unlock()
 			return
 		}
-		receiverState = fmt.Sprintf("polling stream %s at %s", stringOf(built.Stream["stream_id"]), ssfTransmitter)
+		setReceiverState(fmt.Sprintf("polling stream %s at %s", stringOf(built.Stream()["stream_id"]), ssfTransmitter))
 	}()
 }
 
@@ -323,7 +385,26 @@ func route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/live-status" && r.Method == http.MethodGet {
-		liveStatus(w)
+		liveStatus(w, r)
+		return
+	}
+	if r.URL.Path == "/attribute-protected" {
+		protect(w, r, "attribute-protected", "attr1")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/orders/") {
+		id := strings.TrimPrefix(r.URL.Path, "/orders/")
+		if id != "" && !strings.Contains(id, "/") {
+			protect(w, r, "order", id)
+			return
+		}
+	}
+	if r.URL.Path == "/pep-status" && r.Method == http.MethodGet {
+		pepStatus(w, r)
+		return
+	}
+	if r.URL.Path == "/signals/verify" && r.Method == http.MethodPost {
+		verifySignals(w, r)
 		return
 	}
 	switch r.URL.Path {
@@ -366,29 +447,28 @@ func route(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-// liveStatus answers the live test: signed in or not, the subject, the
-// receiver state, and each accepted event's type and jti. Never an assertion.
-func liveStatus(w http.ResponseWriter) {
-	now := time.Now()
+// liveStatus answers the live test: whether the CALLER is signed in, their
+// subject, the receiver state, and each accepted event's type and jti.
+// Never an assertion, and never another user's session.
+func liveStatus(w http.ResponseWriter, r *http.Request) {
 	signedIn := false
 	var subject any
-	sessionsMu.Lock()
-	for _, item := range sessions {
-		if now.After(item.expires) {
-			continue
-		}
+	if current := currentSession(r); current != nil {
 		signedIn = true
-		if subject == nil && item.login.NameID != "" {
-			subject = item.login.NameID
+		if name := displayName(current.login); name != "" {
+			subject = name
 		}
 	}
-	sessionsMu.Unlock()
 	eventsMu.Lock()
 	list := append([]seen{}, events...)
 	eventsMu.Unlock()
-	body, _ := json.Marshal(map[string]any{
-		"signedIn": signedIn, "subject": subject, "receiver": receiverState, "events": list,
-	})
+	payload := map[string]any{
+		"signedIn": signedIn, "subject": subject, "receiver": receiverStatus(), "events": list,
+	}
+	if _, ok := readFile()["pep"].(map[string]any); ok {
+		payload["pep"] = pepStatusMap()
+	}
+	body, _ := json.Marshal(payload)
 	w.Header().Set("content-type", "application/json")
 	w.Header().Set("cache-control", "no-store")
 	_, _ = w.Write(body)
@@ -406,14 +486,129 @@ func page(w http.ResponseWriter, r *http.Request) {
 	if problem != "" && current == nil {
 		body += `<p class="problem">` + html.EscapeString(problem) + `</p>`
 	}
-	body += `<p>Shared Signals: ` + html.EscapeString(receiverState) + `</p>`
 	if current != nil {
-		body += `<p>Signed in as <strong>` + html.EscapeString(current.login.NameID) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>`
-		body += `<form method="post" action="/logout"><button type="submit">Log out</button></form>`
-	} else if problem == "" {
-		body += `<p><a href="/login">Sign in</a></p>`
+		tab := r.URL.Query().Get("tab")
+		if tab != "events" && tab != "pep" {
+			tab = "identity"
+		}
+		identity := `<p>Signed in as <strong>` + html.EscapeString(displayName(current.login)) + `</strong> (` + html.EscapeString(current.login.Binding) + `).</p>` +
+			`<form method="post" action="/logout"><button type="submit">Log out</button></form>`
+		content := identity
+		if tab == "events" {
+			content = eventsPanel(r.URL.Query().Get("verify"))
+		} else if tab == "pep" {
+			content = samlPolicyPanel(sp, problem)
+		}
+		body += sectionTabs(tab) + `<div role="tabpanel" id="panel">` + content + `</div>`
+	} else {
+		body += `<p>Shared Signals: ` + html.EscapeString(receiverStatus()) + `</p>`
+		if problem == "" {
+			body += `<p><a href="/login">Sign in</a></p>`
+		}
+		if _, ok := readFile()["pep"].(map[string]any); ok {
+			body += samlPolicyPanel(sp, problem)
+		}
 	}
 	writePage(w, "saml2-sp", body, http.StatusOK)
+}
+
+func samlPolicyPanel(sp *saml.ServiceProvider, problem string) string {
+	if _, ok := readFile()["pep"].(map[string]any); !ok {
+		return policyFragment(nil)
+	}
+	if status := pepObject(sp); status != nil {
+		return policyFragment(status)
+	}
+	if problem != "" {
+		return "<h2>Policy enforcement</h2>" + `<details class="card pane" id="pep-problems" open><summary><h2>Problems</h2></summary><p class="problem">` + html.EscapeString(problem) + `</p></details>`
+	}
+	return policyFragment(nil)
+}
+
+func sectionTabs(active string) string {
+	return `<nav class="page-tabs" role="tablist" aria-label="Sections">` +
+		tabLink("identity", "Identity", active) +
+		tabLink("events", "CAEP &amp; RISC events", active) +
+		tabLink("pep", "Policy enforcement", active) +
+		`</nav>`
+}
+
+func tabLink(id, label, active string) string {
+	selected := "false"
+	current := ""
+	if id == active {
+		selected = "true"
+		current = ` aria-current="page"`
+	}
+	return `<a class="page-tab" role="tab" href="/?tab=` + id + `" aria-selected="` + selected + `"` + current + `>` + label + `</a>`
+}
+
+func eventsPanel(verify string) string {
+	eventsMu.Lock()
+	list := append([]seen{}, events...)
+	eventsMu.Unlock()
+	notice := ""
+	switch verify {
+	case "sent":
+		notice = `<p class="notice">A verification event was requested; it appears below when the transmitter sends it.</p>`
+	case "refused":
+		notice = `<p class="problem">The transmitter refused the verification request.</p>`
+	}
+	items := ""
+	for i := len(list) - 1; i >= 0; i-- {
+		class := ""
+		if strings.Contains(strings.ToLower(list[i].Type), "verification") {
+			class = ` class="log-item"`
+		}
+		items += "<li" + class + "><p>" + html.EscapeString(list[i].Type) + "</p></li>"
+	}
+	if items == "" {
+		items = `<li class="empty">No CAEP or RISC event yet.</li>`
+	}
+	return notice + "<p><small>Shared Signals: " + html.EscapeString(receiverStatus()) + "</small></p>" +
+		`<form id="verify-form" method="post" action="/signals/verify"><button type="submit">Ask for a verification event</button></form>` +
+		`<ul class="log" id="log">` + items + `</ul>`
+}
+
+func verificationCount(list []seen) int {
+	count := 0
+	for _, event := range list {
+		if strings.Contains(strings.ToLower(event.Type), "verification") {
+			count++
+		}
+	}
+	return count
+}
+
+func verifySignals(w http.ResponseWriter, r *http.Request) {
+	if currentSession(r) == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	eventsMu.Lock()
+	before := verificationCount(events)
+	eventsMu.Unlock()
+	outcome := "refused"
+	if current := currentReceiver(); current != nil {
+		if err := current.Verify(fmt.Sprintf("demo-%d", time.Now().UnixNano())); err != nil {
+			fmt.Fprintf(os.Stderr, "ssf: verification request refused: %v\n", err)
+		} else {
+			outcome = "sent"
+		}
+	}
+	if outcome == "sent" {
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			eventsMu.Lock()
+			got := verificationCount(events)
+			eventsMu.Unlock()
+			if got > before {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	http.Redirect(w, r, "/?tab=events&verify="+outcome, http.StatusSeeOther)
 }
 
 func login(w http.ResponseWriter, r *http.Request) {
@@ -482,8 +677,8 @@ func acs(w http.ResponseWriter, r *http.Request) {
 	sessionsMu.Lock()
 	sessions[sid] = &held{login: login, expires: until}
 	sessionsMu.Unlock()
-	if receiver != nil {
-		receiver.Track(sid, login, &until)
+	if current := currentReceiver(); current != nil {
+		current.Track(sid, login, &until)
 	}
 	fmt.Printf("signed in %s by %s (assertion %s)\n", login.NameID, login.Binding, login.AssertionID)
 	http.SetCookie(w, clear)
@@ -496,8 +691,8 @@ func logout(w http.ResponseWriter, r *http.Request) {
 		sessionsMu.Lock()
 		delete(sessions, sid)
 		sessionsMu.Unlock()
-		if receiver != nil {
-			receiver.Untrack(sid)
+		if current := currentReceiver(); current != nil {
+			current.Untrack(sid)
 		}
 	}
 	http.SetCookie(w, makeCookie("sid", "", "/", 0, "Lax"))
@@ -583,8 +778,240 @@ func random(n int) []byte {
 	return buf
 }
 
+func displayName(login *saml.SamlLogin) string {
+	if login == nil {
+		return ""
+	}
+	if name := login.Username(); name != "" {
+		return name
+	}
+	return login.NameID
+}
+
+func protect(w http.ResponseWriter, r *http.Request, resourceType, resourceID string) {
+	action := "write"
+	if r.Method == http.MethodGet {
+		action = "read"
+	}
+	current := currentSession(r)
+	if current == nil {
+		writePage(w, "Sign in first",
+			`<h1>Sign in first</h1><p><a class="button primary" href="/login">Sign in</a></p>`,
+			http.StatusUnauthorized)
+		return
+	}
+	sp, err := provider()
+	if err != nil || sp == nil {
+		writePage(w, "Forbidden",
+			`<h1>No decision</h1><p class="problem">No decision could be asked for: the service provider is not configured</p>`,
+			http.StatusForbidden)
+		return
+	}
+	title, body, status := decideAccess(sp, currentReceiver(), cookieValue(r, "sid"), current.login, action, resourceType, resourceID)
+	writePage(w, title, body, status)
+}
+
+func pepStatus(w http.ResponseWriter, r *http.Request) {
+	if currentSession(r) == nil {
+		w.Header().Set("content-type", "application/json")
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"signedIn":false}`)
+		return
+	}
+	raw, _ := json.Marshal(map[string]any{"pep": pepStatusMap()})
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("cache-control", "no-store")
+	_, _ = w.Write(raw)
+}
+
+// pepStatusMap is the embedded PEP's status. It calls the service provider
+// only when the file has a pep object, and it holds no secret.
+func pepStatusMap() map[string]any {
+	if _, ok := readFile()["pep"].(map[string]any); !ok {
+		return map[string]any{}
+	}
+	sp, err := provider()
+	if err != nil || sp == nil {
+		text := "the service provider is not configured"
+		if err != nil {
+			text = err.Error()
+		}
+		return map[string]any{"running": false, "lastError": text}
+	}
+	return pepStatusOf(sp)
+}
+
+func policyFragment(status any) string {
+	if status == nil {
+		return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>"
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil {
+		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
+	}
+	local := false
+	if mode, ok := doc["Mode"].(string); ok && mode == "local" {
+		local = true
+	}
+	decisions := pepRow("Decisions", pepText(doc["Decisions"])) +
+		pepRow("Allowed", pepText(doc["Allowed"])) +
+		pepRow("Denied", pepText(doc["Refused"])) +
+		pepRow("Unavailable (no decision; refused)", pepText(doc["Unavailable"])) +
+		pepRow("Stopped by an obligation", pepText(doc["Undischargeable"])) +
+		pepRow("Mean time per decision", pepMicros(doc["MeanDecisionMicros"])) +
+		pepRow("Slowest decision", pepMicros(doc["MaxDecisionMicros"]))
+	if !local {
+		decisions += pepRow("Permit cache", pepText(doc["PermitCacheEntries"])+" held, "+pepText(doc["PermitCacheHits"])+" answered from it")
+	}
+	held := "— (central mode: iya-sts decides)"
+	if local {
+		held = pepText(doc["PolicyCount"])
+	}
+	policy := pepRow("Policies held", held) +
+		pepRow("Last policy update", pepWhen(doc["SincePolicyUpdate"], true)) +
+		pepRow("Last pull (changed or not)", pepWhen(doc["SinceLastPull"], true)) +
+		pepRow("Next scheduled pull", pepWhen(doc["UntilNextPull"], false)) +
+		pepRow("Pulls", pepText(doc["Pulls"])+" ("+pepText(doc["PullsChanged"])+" brought changes, "+pepText(doc["PullFailures"])+" failed)") +
+		pepRow("Policy-change events", pepText(doc["EventsReceived"])+" acted on, "+pepText(doc["EventsIgnored"])+" for another PEP; last "+pepWhen(doc["SinceLastEvent"], true)) +
+		pepRow("Catalogue claims sent", pepText(doc["CatalogueSubjectProperties"]))
+	if local {
+		policy += pepRow("Policy set version", pepText(doc["SyncToken"]))
+	}
+	policy += pepRow("Catalogue version", pepText(doc["CatalogueToken"]))
+	up := strings.TrimPrefix(pepWhen(doc["Uptime"], false), "in ")
+	thePEP := pepRow("Name", pepText(doc["Name"])) +
+		pepRow("Mode", pepText(doc["Mode"])) +
+		pepRow("Application", pepText(doc["Application"])) +
+		pepRow("iya-sts", pepText(doc["PDPURL"])) +
+		pepRow("Registered", pepText(doc["Registered"])) +
+		pepRow("Running", pepText(doc["Running"])+" (up "+up+")") +
+		pepRow("Policy-change events on the stream", pepText(doc["EventStream"])) +
+		pepRow("Protocol version", pepText(doc["ProtocolVersion"])) +
+		pepRow("Key thumbprint", pepText(doc["KeyThumbprint"]))
+	control := pepRow("Heartbeats", pepText(doc["Heartbeats"])+" ("+pepText(doc["HeartbeatFailures"])+" failed)") +
+		pepRow("Last heartbeat", pepWhen(doc["SinceLastHeartbeat"], true)) +
+		pepRow("Next heartbeat", pepWhen(doc["UntilNextHeartbeat"], false)) +
+		pepRow("Registrations", pepText(doc["Registrations"])) +
+		pepRow("Decision records", pepText(doc["RecordsQueued"])+" queued, "+pepText(doc["RecordsShipped"])+" sent, "+pepText(doc["RecordsDropped"])+" dropped")
+	out := "<h2>Policy enforcement</h2>"
+	if text, ok := doc["LastError"].(string); ok && text != "" {
+		out += `<details class="card pane" id="pep-problems" open><summary><h2>Problems</h2></summary><p class="problem">` + html.EscapeString(text) + `</p></details>`
+	}
+	out += pepPane("pep-decisions", "Decisions", decisions)
+	out += pepPane("pep-cached-policy", "Cached policy", policy)
+	out += pepPane("pep-the-pep", "The PEP", thePEP)
+	out += pepPane("pep-control-plane", "Control plane", control)
+	return out
+}
+
+func pepPane(id, title, rows string) string {
+	return `<details class="card pane" id="` + id + `" open><summary><h2>` + html.EscapeString(title) + `</h2></summary><table class="facts">` + rows + `</table></details>`
+}
+
+func pepRow(label, value string) string {
+	return "<tr><th>" + html.EscapeString(label) + "</th><td>" + html.EscapeString(value) + "</td></tr>"
+}
+
+func pepText(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "—"
+	case string:
+		if v == "" {
+			return "—"
+		}
+		return v
+	case bool:
+		if v {
+			return "yes"
+		}
+		return "no"
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return fmt.Sprint(v)
+	case int:
+		return fmt.Sprintf("%d", v)
+	case int64:
+		return fmt.Sprintf("%d", v)
+	case json.Number:
+		return v.String()
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func pepNumber(value any) (int64, bool) {
+	switch n := value.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
+	}
+}
+
+func pepWhen(value any, ago bool) string {
+	n, ok := pepNumber(value)
+	if !ok {
+		return "—"
+	}
+	seconds := n / 1000
+	if seconds == 0 {
+		if ago {
+			return "just now"
+		}
+		return "now"
+	}
+	var text string
+	if seconds < 120 {
+		text = fmt.Sprintf("%d s", seconds)
+	} else if seconds < 7200 {
+		text = fmt.Sprintf("%d min %d s", seconds/60, seconds%60)
+	} else {
+		text = fmt.Sprintf("%d h %d min", seconds/3600, (seconds%3600)/60)
+	}
+	if ago {
+		return text + " ago"
+	}
+	return "in " + text
+}
+
+func pepMicros(value any) string {
+	n, ok := pepNumber(value)
+	if !ok {
+		return "—"
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%.1f ms", float64(n)/1000)
+	}
+	return fmt.Sprintf("%d µs", n)
+}
+
 func writePage(w http.ResponseWriter, title, body string, status int) {
+	nav := `<header><nav class="site-nav" aria-label="Demo pages">` +
+		`<a href="/">Demo home</a>` +
+		`<a href="/attribute-protected">Attribute-protected</a>` +
+		`<a href="/orders/42">Order 42</a>` +
+		`</nav></header>`
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = io.WriteString(w, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"+html.EscapeString(title)+"</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body>"+body+"</body></html>")
+	_, _ = io.WriteString(w, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"+
+		html.EscapeString(title)+`</title><link rel="stylesheet" href="/styles.css"></head><body>`+
+		nav+`<main>`+body+`</main></body></html>`)
 }

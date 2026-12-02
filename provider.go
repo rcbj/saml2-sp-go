@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,11 +35,17 @@ type LoginRequest struct {
 	HTML            string
 }
 
-// ServiceProvider is the SAML 2.0 service provider.
+// ServiceProvider is the SAML 2.0 service provider. One value serves every
+// request goroutine; see the README's goroutine-safety section.
 type ServiceProvider struct {
+	// Config is the resolved configuration. It is read on every request,
+	// so treat it as read-only once Create or FromFile has returned.
 	Config *Config
-	Idp    *IdpMetadata
+	// idp is published atomically, so RefreshMetadata may run while
+	// requests are served: each request reads one consistent document.
+	idp    atomic.Pointer[IdpMetadata]
 	replay *MemoryReplayCache
+	pep    embeddedPEP
 }
 
 // Create resolves config and loads the identity provider's metadata.
@@ -52,6 +59,10 @@ func Create(config map[string]any, baseDir string, replay *MemoryReplayCache) (*
 		sp.replay = NewMemoryReplayCache(0)
 	}
 	if _, err := sp.RefreshMetadata(); err != nil {
+		return nil, err
+	}
+	if err := sp.startPep(); err != nil {
+		sp.StopPep()
 		return nil, err
 	}
 	return sp, nil
@@ -68,6 +79,10 @@ func FromFile(path string, overrides map[string]any, replay *MemoryReplayCache) 
 		sp.replay = NewMemoryReplayCache(0)
 	}
 	if _, err := sp.RefreshMetadata(); err != nil {
+		return nil, err
+	}
+	if err := sp.startPep(); err != nil {
+		sp.StopPep()
 		return nil, err
 	}
 	return sp, nil
@@ -107,7 +122,7 @@ func (sp *ServiceProvider) RefreshMetadata() (*IdpMetadata, error) {
 	if err != nil {
 		return nil, err
 	}
-	sp.Idp = meta
+	sp.idp.Store(meta)
 	return meta, nil
 }
 
@@ -116,16 +131,24 @@ func (sp *ServiceProvider) Metadata() string {
 	return MetadataDocument(sp.Config)
 }
 
-func (sp *ServiceProvider) idp() (*IdpMetadata, error) {
-	if sp.Idp == nil {
+// Idp is the identity provider's metadata as last loaded. RefreshMetadata
+// replaces it whole; the document itself is never changed, so do not
+// change it either.
+func (sp *ServiceProvider) Idp() *IdpMetadata {
+	return sp.idp.Load()
+}
+
+func (sp *ServiceProvider) loadedIdp() (*IdpMetadata, error) {
+	meta := sp.idp.Load()
+	if meta == nil {
 		return nil, errCode("metadata", "the identity provider's metadata has not been loaded")
 	}
-	return sp.Idp, nil
+	return meta, nil
 }
 
 // Login builds a signed AuthnRequest.
 func (sp *ServiceProvider) Login(opt LoginOptions) (*LoginRequest, error) {
-	idp, err := sp.idp()
+	idp, err := sp.loadedIdp()
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +224,7 @@ func (sp *ServiceProvider) Login(opt LoginOptions) (*LoginRequest, error) {
 
 // Acs consumes a Response on POST, redirect, or artifact.
 func (sp *ServiceProvider) Acs(method, rawURL string, body any, requestIDs []string) (*SamlLogin, error) {
-	idp, err := sp.idp()
+	idp, err := sp.loadedIdp()
 	if err != nil {
 		return nil, err
 	}

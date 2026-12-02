@@ -64,6 +64,25 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// listenLocal binds 127.0.0.1:0 and retries a port this suite must not use.
+func listenLocal(t *testing.T) net.Listener {
+	t.Helper()
+	for attempt := 0; attempt < 32; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		if port == 3000 || port == 8081 || (port >= 18481 && port <= 18495) {
+			_ = listener.Close()
+			continue
+		}
+		return listener
+	}
+	t.Fatal("no unreserved loopback port")
+	return nil
+}
+
 func isoOff(ms int) string {
 	return time.Now().UTC().Add(time.Duration(ms) * time.Millisecond).Format("2006-01-02T15:04:05.000Z")
 }

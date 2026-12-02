@@ -138,6 +138,33 @@ func rsaPrivate(key crypto.Signer) (*rsa.PrivateKey, string) {
 	}
 }
 
+func requireTLSClientIdentity(certPEM, keyPEM string) error {
+	refuse := func(err error) error {
+		detail := "no certificate"
+		if err != nil {
+			detail = err.Error()
+		}
+		return errCause("config",
+			"ssf.clientCertificate and ssf.clientKey are not a usable TLS client identity: "+detail, err)
+	}
+	if _, err := loadCertificate(certPEM); err != nil {
+		return refuse(err)
+	}
+	if !strings.Contains(keyPEM, "BEGIN PRIVATE KEY") {
+		return refuse(fmt.Errorf("the key is not PKCS#8"))
+	}
+	signer, err := loadPrivateKey(keyPEM)
+	if err != nil {
+		return refuse(err)
+	}
+	switch signer.(type) {
+	case *rsa.PrivateKey, *ecdsa.PrivateKey:
+		return nil
+	default:
+		return refuse(fmt.Errorf("the key is not RSA or EC"))
+	}
+}
+
 func samePublic(key *rsa.PrivateKey, cert *x509.Certificate) bool {
 	pub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok {

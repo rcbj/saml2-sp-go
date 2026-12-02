@@ -13,6 +13,14 @@ import (
 
 const pollMethod = "urn:ietf:rfc:8936"
 
+const maxSubjectCalls = 1000
+
+type subjectCall struct {
+	add   bool
+	kind  string
+	value string
+}
+
 // Logger receives the receiver's operational messages.
 type Logger interface {
 	Info(message string)
@@ -74,10 +82,23 @@ type SignalsReceiver struct {
 	pollInterval     time.Duration
 	maxEvents        int
 	log              Logger
+	pep              embeddedPEP
+	addSubjects      bool
+	// trackMu makes Track's and forget's index change, the check for the
+	// person's other sessions and the queued Add or Remove Subject one
+	// step, so a sign-in and a sign-out of the same person cannot leave
+	// the queue's last word wrong.
+	trackMu        sync.Mutex
+	subjectCalls   []subjectCall
+	subjectMu      sync.Mutex
+	subjectError   string
+	pepArmed       bool
+	pepStream      string
+	pepStreamSaved bool
 
 	mu       sync.Mutex
 	config   map[string]any
-	Stream   map[string]any
+	stream   map[string]any
 	keys     []map[string]any
 	keysAt   time.Time
 	ack      []string
@@ -140,19 +161,82 @@ func NewSignalsReceiver(opt ReceiverOptions) (*SignalsReceiver, error) {
 		pollInterval:     time.Duration(interval) * time.Millisecond,
 		maxEvents:        maxEvents,
 		log:              log,
+		addSubjects:      true,
 		errs:             map[string]map[string]string{},
 		handlers:         map[string][]func(*SignalEvent) error{},
 	}, nil
 }
 
-// Track remembers a local session so a later event can end it.
-func (r *SignalsReceiver) Track(localID string, login *SamlLogin, expiresAt *time.Time) {
-	r.index.Add(TrackedFrom(localID, login, r.subjectAttribute, expiresAt))
+// AddSubjectsSetting is what an ssf block's addSubjects says. Absent means on.
+func AddSubjectsSetting(ssf map[string]any) (bool, error) {
+	if ssf == nil {
+		return true, nil
+	}
+	value, ok := ssf["addSubjects"]
+	if !ok || value == nil {
+		return true, nil
+	}
+	flag, isBool := value.(bool)
+	if !isBool {
+		return false, errCode("config", "ssf.addSubjects must be true or false")
+	}
+	return flag, nil
 }
 
-// Untrack forgets a local session.
+// SetAddSubjects chooses whether sign-in and sign-out send Add Subject and
+// Remove Subject. On unless set false. Call it before Start and before the
+// first Track; it is not safe to change while requests are served.
+func (r *SignalsReceiver) SetAddSubjects(on bool) *SignalsReceiver {
+	r.addSubjects = on
+	return r
+}
+
+// Stream is a copy of the stream Start found or created, or nil before it.
+func (r *SignalsReceiver) Stream() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stream == nil {
+		return nil
+	}
+	copied := make(map[string]any, len(r.stream))
+	for key, value := range r.stream {
+		copied[key] = value
+	}
+	return copied
+}
+
+// SessionIndex is the index Track writes.
+func (r *SignalsReceiver) SessionIndex() *MemorySessionIndex { return r.index }
+
+// SubjectError is the last Add or Remove Subject refusal. It is never fatal.
+func (r *SignalsReceiver) SubjectError() string {
+	r.subjectMu.Lock()
+	defer r.subjectMu.Unlock()
+	return r.subjectError
+}
+
+// EventsRequested is the event types this receiver asks its stream for.
+func (r *SignalsReceiver) EventsRequested() []string {
+	return append([]string{}, r.eventsRequested...)
+}
+
+// Track remembers a local session so a later event can end it.
+func (r *SignalsReceiver) Track(localID string, login *SamlLogin, expiresAt *time.Time) {
+	record := TrackedFrom(localID, login, r.subjectAttribute, expiresAt)
+	r.trackMu.Lock()
+	defer r.trackMu.Unlock()
+	r.index.Add(record)
+	if !r.addSubjects {
+		return
+	}
+	for _, item := range subjectIdentifiers(record) {
+		r.queueSubject(true, item.kind, item.value)
+	}
+}
+
+// Untrack forgets a local session and, when it was the last one, removes the subject.
 func (r *SignalsReceiver) Untrack(localID string) {
-	r.index.Remove(localID)
+	r.forget(localID)
 }
 
 // On registers a handler for one event type, or "*" for every type.
@@ -270,7 +354,7 @@ func (r *SignalsReceiver) ensureStream() (map[string]any, error) {
 			}
 			delivery, _ := stream["delivery"].(map[string]any)
 			if stringOf(delivery["method"]) == pollMethod {
-				return stream, nil
+				return r.withRequestedEvents(stream, endpoint), nil
 			}
 		}
 	} else if status != 404 {
@@ -312,6 +396,9 @@ func (r *SignalsReceiver) Start() error {
 		return nil
 	}
 	r.sched.Unlock()
+	if err := r.armPep(); err != nil {
+		return err
+	}
 	config, err := r.discover()
 	if err != nil {
 		return err
@@ -326,6 +413,10 @@ func (r *SignalsReceiver) Start() error {
 	if err != nil {
 		return err
 	}
+	r.mu.Lock()
+	r.stream = stream
+	r.mu.Unlock()
+	r.reportStreamAtStart()
 	delivery, _ := stream["delivery"].(map[string]any)
 	if stringOf(delivery["endpoint_url"]) == "" {
 		return errCode("ssf", "the stream has no poll endpoint_url")
@@ -335,11 +426,9 @@ func (r *SignalsReceiver) Start() error {
 		r.sched.Unlock()
 		return nil
 	}
-	r.mu.Lock()
-	r.Stream = stream
-	r.mu.Unlock()
 	r.running = true
 	r.sched.Unlock()
+	r.queueApplicationSubject()
 	delivered, _ := stream["events_delivered"].([]any)
 	r.log.Info(fmt.Sprintf("ssf: polling stream %s at %s, delivering %d event type(s)", stringOf(stream["stream_id"]), stringOf(delivery["endpoint_url"]), len(delivered)))
 	r.iteration()
@@ -356,6 +445,7 @@ func (r *SignalsReceiver) Stop() {
 	}
 	r.sched.Unlock()
 	r.wg.Wait()
+	r.setPepStream(pepStreamDown)
 }
 
 func (r *SignalsReceiver) iteration() {
@@ -408,8 +498,9 @@ func (r *SignalsReceiver) PollOnce() (bool, error) {
 }
 
 func (r *SignalsReceiver) pollNow() (bool, error) {
+	r.sendSubjectCalls()
 	r.mu.Lock()
-	delivery, _ := r.Stream["delivery"].(map[string]any)
+	delivery, _ := r.stream["delivery"].(map[string]any)
 	url := stringOf(delivery["endpoint_url"])
 	ack := r.ack
 	r.ack = nil
@@ -436,6 +527,7 @@ func (r *SignalsReceiver) pollNow() (bool, error) {
 		}
 		r.errs = merged
 		r.mu.Unlock()
+		r.setPepStream(pepStreamDown)
 		if err != nil {
 			return false, err
 		}
@@ -466,6 +558,9 @@ func (r *SignalsReceiver) pollNow() (bool, error) {
 		r.mu.Unlock()
 	}
 	more, _ := payload["moreAvailable"].(bool)
+	if r.pepStreamSaved {
+		r.setPepStream(r.pepStream)
+	}
 	return more, nil
 }
 
@@ -492,7 +587,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	}
 	r.mu.Lock()
 	issuer := stringOf(r.config["issuer"])
-	want := r.Stream["aud"]
+	want := r.stream["aud"]
 	r.mu.Unlock()
 	if stringOf(payload["iss"]) != issuer {
 		return errCode("validation", fmt.Sprintf("the SET was issued by %s, not %s", stringOf(payload["iss"]), issuer))
@@ -576,7 +671,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			}
 			if event.Ended {
 				for _, localID := range sessions {
-					r.index.Remove(localID)
+					r.forget(localID)
 				}
 			}
 		}
@@ -618,7 +713,7 @@ func (r *SignalsReceiver) Verify(state string) error {
 	if r.config != nil {
 		endpoint = stringOf(r.config["verification_endpoint"])
 	}
-	streamID := stringOf(r.Stream["stream_id"])
+	streamID := stringOf(r.stream["stream_id"])
 	r.mu.Unlock()
 	if endpoint == "" {
 		return errCode("ssf", "the transmitter publishes no verification_endpoint")
@@ -635,4 +730,288 @@ func (r *SignalsReceiver) Verify(state string) error {
 		return errCode("ssf", fmt.Sprintf("verification answered %d", status))
 	}
 	return nil
+}
+
+func (r *SignalsReceiver) armPep() error {
+	if r.pepArmed || r.pep == nil {
+		return nil
+	}
+	if r.tls != nil && r.tls.Key != "" && r.pep.sharesKey(r.tls.Key) {
+		return errCode("config", "the receiver's TLS client key (ssf.clientKey, or the SP's "+
+			"privateKey it falls back to) is pep.assertionKey; the PEP needs a key of its own")
+	}
+	if !r.pep.wantsEvents() {
+		r.pep = nil
+		r.pepArmed = true
+		return nil
+	}
+	eventType := policiesChangedEvent
+	found := false
+	for _, item := range r.eventsRequested {
+		if item == eventType {
+			found = true
+		}
+	}
+	if !found {
+		r.eventsRequested = append(r.eventsRequested, eventType)
+	}
+	bound := r.pep
+	r.On(eventType, func(event *SignalEvent) error {
+		bound.onPolicyEvent(event.Payload)
+		return nil
+	})
+	r.pepArmed = true
+	return nil
+}
+
+func (r *SignalsReceiver) withRequestedEvents(found map[string]any, endpoint string) map[string]any {
+	requested, ok := stringList(found["events_requested"])
+	if !ok {
+		requested, ok = stringList(found["events_delivered"])
+	}
+	if !ok {
+		return found
+	}
+	var missing []string
+	for _, event := range r.eventsRequested {
+		have := false
+		for _, item := range requested {
+			if item == event {
+				have = true
+			}
+		}
+		if !have {
+			missing = append(missing, event)
+		}
+	}
+	if len(missing) == 0 {
+		return found
+	}
+	streamID := stringOf(found["stream_id"])
+	merged := append(append([]string{}, requested...), missing...)
+	added := strings.Join(missing, ", ")
+	status, parsed, err := r.call("PATCH", endpoint, map[string]any{
+		"stream_id": streamID, "events_requested": merged,
+	}, true)
+	if err != nil {
+		r.log.Error(fmt.Sprintf("ssf: adding %s to stream %s failed: %s", added, streamID, err.Error()))
+		return found
+	}
+	body, _ := parsed.(map[string]any)
+	if status == 200 && body != nil && stringOf(body["stream_id"]) == streamID {
+		if _, present := body["delivery"]; !present {
+			if delivery, present := found["delivery"]; present {
+				body["delivery"] = delivery
+			}
+		}
+		return body
+	}
+	r.log.Error(fmt.Sprintf("ssf: adding %s to stream %s answered %d: %s", added, streamID, status, clipText(parsed)))
+	return found
+}
+
+func (r *SignalsReceiver) reportStreamAtStart() {
+	r.mu.Lock()
+	stream := r.stream
+	r.mu.Unlock()
+	if r.pep == nil || stream == nil {
+		return
+	}
+	state := pepStreamRequested
+	if present, carries := arrayCarriesPolicy(stream["events_delivered"]); present {
+		state = streamState(carries)
+	} else if present, carries := arrayCarriesPolicy(stream["events_requested"]); present {
+		state = streamState(carries)
+	}
+	r.pepStream = state
+	r.pepStreamSaved = true
+	r.setPepStream(state)
+}
+
+func streamState(carries bool) string {
+	if carries {
+		return pepStreamRequested
+	}
+	return pepStreamExcluded
+}
+
+func arrayCarriesPolicy(value any) (bool, bool) {
+	items, ok := value.([]any)
+	if !ok {
+		return false, false
+	}
+	for _, item := range items {
+		if stringOf(item) == policiesChangedEvent {
+			return true, true
+		}
+	}
+	return true, false
+}
+
+func (r *SignalsReceiver) setPepStream(state string) {
+	if r.pep == nil {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Warn(fmt.Sprintf("ssf: the PEP was not told the stream is %s: %v", state, recovered))
+		}
+	}()
+	r.pep.setEventStream(state)
+}
+
+func (r *SignalsReceiver) queueApplicationSubject() {
+	if !r.addSubjects || r.pep == nil {
+		return
+	}
+	application := r.pep.application()
+	if application == "" {
+		return
+	}
+	r.subjectMu.Lock()
+	defer r.subjectMu.Unlock()
+	r.subjectCalls = append([]subjectCall{{add: true, kind: "opaque", value: application}}, r.subjectCalls...)
+}
+
+func (r *SignalsReceiver) forget(localID string) {
+	r.trackMu.Lock()
+	defer r.trackMu.Unlock()
+	record := r.index.Take(localID)
+	if record == nil || !r.addSubjects {
+		return
+	}
+	for _, item := range subjectIdentifiers(*record) {
+		var others []string
+		if item.kind == "email" {
+			others = r.index.ByEmail(item.value)
+		} else {
+			others = r.index.ByPerson(item.value)
+		}
+		if len(others) == 0 {
+			r.queueSubject(false, item.kind, item.value)
+		}
+	}
+}
+
+func (r *SignalsReceiver) queueSubject(add bool, kind, value string) {
+	r.subjectMu.Lock()
+	defer r.subjectMu.Unlock()
+	if len(r.subjectCalls) >= maxSubjectCalls {
+		r.subjectCalls = r.subjectCalls[1:]
+		r.log.Warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest")
+	}
+	r.subjectCalls = append(r.subjectCalls, subjectCall{add: add, kind: kind, value: value})
+}
+
+func (r *SignalsReceiver) sendSubjectCalls() {
+	r.mu.Lock()
+	streamID := ""
+	if r.stream != nil {
+		streamID = stringOf(r.stream["stream_id"])
+	}
+	addEndpoint := ""
+	removeEndpoint := ""
+	issuer := ""
+	if r.config != nil {
+		addEndpoint = stringOf(r.config["add_subject_endpoint"])
+		removeEndpoint = stringOf(r.config["remove_subject_endpoint"])
+		issuer = stringOf(r.config["issuer"])
+	}
+	r.mu.Unlock()
+	if streamID == "" {
+		return
+	}
+	r.subjectMu.Lock()
+	calls := r.subjectCalls
+	r.subjectCalls = nil
+	r.subjectMu.Unlock()
+	for _, call := range calls {
+		endpoint := removeEndpoint
+		what := "removing"
+		if call.add {
+			endpoint = addEndpoint
+			what = "adding"
+		}
+		if endpoint == "" {
+			continue
+		}
+		subject := map[string]any{"format": call.kind}
+		switch call.kind {
+		case "email":
+			subject["email"] = call.value
+		case "opaque":
+			subject["id"] = call.value
+		default:
+			subject["iss"] = issuer
+			subject["sub"] = call.value
+		}
+		body := map[string]any{"stream_id": streamID, "subject": subject}
+		if call.add {
+			body["verified"] = true
+		}
+		unexpected := true
+		var line string
+		status, parsed, err := r.call("POST", endpoint, body, true)
+		if err != nil {
+			line = fmt.Sprintf("ssf: %s an %s subject on stream %s failed: %s", what, call.kind, streamID, err.Error())
+		} else if status == 200 || status == 204 {
+			continue
+		} else if status == 403 {
+			unexpected = false
+			line = fmt.Sprintf("ssf: %s an %s subject on stream %s was refused (403; the transmitter may know no active session for it yet); not retried",
+				what, call.kind, streamID)
+		} else {
+			line = fmt.Sprintf("ssf: %s an %s subject on stream %s answered %d: %s", what, call.kind, streamID, status, clipText(parsed))
+		}
+		if unexpected {
+			r.log.Error(line)
+		} else {
+			r.log.Warn(line)
+		}
+		r.subjectMu.Lock()
+		r.subjectError = line
+		r.subjectMu.Unlock()
+	}
+}
+
+func subjectIdentifiers(record SessionRecord) []subjectCall {
+	var out []subjectCall
+	if record.Person != "" {
+		out = append(out, subjectCall{kind: "iss_sub", value: record.Person})
+	}
+	if record.Email != "" {
+		out = append(out, subjectCall{kind: "email", value: record.Email})
+	}
+	return out
+}
+
+func stringList(value any) ([]string, bool) {
+	switch typed := value.(type) {
+	case []string:
+		return append([]string{}, typed...), true
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			text, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, text)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func clipText(value any) string {
+	raw, err := json.Marshal(value)
+	text := fmt.Sprint(value)
+	if err == nil {
+		text = string(raw)
+	}
+	if len(text) > 300 {
+		return text[:300]
+	}
+	return text
 }

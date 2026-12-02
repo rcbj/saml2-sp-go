@@ -54,18 +54,22 @@ func signJWS(payload map[string]any, key *rsa.PrivateKey, header map[string]any)
 }
 
 type txStub struct {
-	mu       sync.Mutex
-	queue    map[string]string
-	acked    []string
-	errs     map[string]any
-	streams  []map[string]any
-	created  int
-	url      string
-	server   *http.Server
-	listener net.Listener
-	hold     chan struct{}
-	entered  chan struct{}
-	once     sync.Once
+	mu               sync.Mutex
+	queue            map[string]string
+	acked            []string
+	errs             map[string]any
+	streams          []map[string]any
+	patches          []map[string]any
+	subjects         []map[string]any
+	subjectEndpoints bool
+	refuseSubjects   bool
+	created          int
+	url              string
+	server           *http.Server
+	listener         net.Listener
+	hold             chan struct{}
+	entered          chan struct{}
+	once             sync.Once
 }
 
 func (s *txStub) close() { _ = s.server.Close() }
@@ -74,10 +78,7 @@ func startTransmitter(t *testing.T) *txStub {
 	t.Helper()
 	stub := &txStub{queue: map[string]string{}, errs: map[string]any{}}
 	jwk := jwkOf(txKey, "k1")
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenLocal(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -92,11 +93,19 @@ func startTransmitter(t *testing.T) *txStub {
 			_, _ = w.Write(payload)
 		}
 		if path == "/.well-known/ssf-configuration" {
-			write(200, map[string]any{
+			stub.mu.Lock()
+			subjectsOn := stub.subjectEndpoints
+			stub.mu.Unlock()
+			body := map[string]any{
 				"issuer": stub.url, "jwks_uri": stub.url + "/jwks",
 				"configuration_endpoint": stub.url + "/ssf/stream", "verification_endpoint": stub.url + "/ssf/verify",
 				"delivery_methods_supported": []string{pollMethod},
-			})
+			}
+			if subjectsOn {
+				body["add_subject_endpoint"] = stub.url + "/ssf/add"
+				body["remove_subject_endpoint"] = stub.url + "/ssf/remove"
+			}
+			write(200, body)
 			return
 		}
 		if path == "/jwks" {
@@ -125,6 +134,32 @@ func startTransmitter(t *testing.T) *txStub {
 			stub.streams = append(stub.streams, stream)
 			stub.mu.Unlock()
 			write(201, stream)
+			return
+		}
+		if path == "/ssf/stream" && r.Method == http.MethodPatch {
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			stub.mu.Lock()
+			stub.patches = append(stub.patches, body)
+			stub.mu.Unlock()
+			// Delivery is omitted on purpose: the receiver copies it from the stream it already holds.
+			write(200, map[string]any{
+				"stream_id": body["stream_id"], "events_requested": body["events_requested"],
+			})
+			return
+		}
+		if path == "/ssf/add" || path == "/ssf/remove" {
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			stub.mu.Lock()
+			stub.subjects = append(stub.subjects, body)
+			refused := stub.refuseSubjects
+			stub.mu.Unlock()
+			if refused {
+				write(403, map[string]any{"err": "no session"})
+				return
+			}
+			write(204, nil)
 			return
 		}
 		if strings.HasPrefix(path, "/ssf/poll/") {
@@ -287,8 +322,8 @@ func TestSharedSignals(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiver.Stop()
-		if stub.created != 1 || stringOf(receiver.Stream["stream_id"]) != "s1" {
-			t.Fatalf("created %d stream %v", stub.created, receiver.Stream)
+		if stub.created != 1 || stringOf(receiver.Stream()["stream_id"]) != "s1" {
+			t.Fatalf("created %d stream %v", stub.created, receiver.Stream())
 		}
 		receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
 		receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
@@ -344,8 +379,8 @@ func TestSharedSignals(t *testing.T) {
 			t.Fatal(err)
 		}
 		again.Stop()
-		if stub.created != 1 || stringOf(again.Stream["stream_id"]) != "s1" {
-			t.Fatalf("reused created %d %v", stub.created, again.Stream["stream_id"])
+		if stub.created != 1 || stringOf(again.Stream()["stream_id"]) != "s1" {
+			t.Fatalf("reused created %d %v", stub.created, again.Stream()["stream_id"])
 		}
 		_ = j1
 	})

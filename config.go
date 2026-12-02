@@ -36,6 +36,11 @@ type Config struct {
 	IdpCA                   string
 	IdpEntityID             string
 	NameIDFormat            string
+	// Pep is the pep section with this library's defaults, or nil when
+	// there is none. pdpUrl and application are filled when the PEP starts.
+	Pep                  map[string]any
+	SsfClientCertificate string
+	SsfClientKey         string
 }
 
 func (c *Config) Has(key string) bool {
@@ -289,7 +294,101 @@ func ResolveConfig(config map[string]any, baseDir string) (*Config, error) {
 	if text, _ := config["nameIdFormat"].(string); text != "" {
 		out.NameIDFormat = text
 	}
+	pepSection, err := pepSection(config, base, out.IdpCA)
+	if err != nil {
+		return nil, err
+	}
+	out.Pep = pepSection
+	certPEM, keyPEM, err = ssfClient(config["ssf"], base)
+	if err != nil {
+		return nil, err
+	}
+	out.SsfClientCertificate = certPEM
+	out.SsfClientKey = keyPEM
 	return out, nil
+}
+
+func pepSection(config map[string]any, base, idpCA string) (map[string]any, error) {
+	raw, exists := config["pep"]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return nil, errCode("config", "pep must be an object")
+	}
+	mapped := map[string]any{}
+	for key, value := range obj {
+		mapped[key] = value
+	}
+	if key, ok := mapped["assertionKey"].(string); ok {
+		expanded, err := expand(key)
+		if err != nil {
+			return nil, err
+		}
+		if expanded != "" && !filepath.IsAbs(expanded) {
+			expanded = filepath.Clean(filepath.Join(base, expanded))
+		}
+		mapped["assertionKey"] = expanded
+	}
+	if _, present := mapped["signals"]; !present {
+		_, ssfObj := config["ssf"].(map[string]any)
+		mapped["signals"] = ssfObj && config["signals"] != false
+	}
+	if _, present := mapped["tlsCa"]; !present && idpCA != "" {
+		mapped["tlsCa"] = idpCA
+	}
+	return mapped, nil
+}
+
+func ssfText(block map[string]any, name string) (string, bool, error) {
+	value, ok := block[name]
+	if !ok || value == nil {
+		return "", false, nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", false, errCode("config", "ssf."+name+" must be a PEM, a file path or a placeholder")
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", false, nil
+	}
+	return text, true, nil
+}
+
+func ssfClient(ssf any, base string) (string, string, error) {
+	block, ok := ssf.(map[string]any)
+	if !ok {
+		return "", "", nil
+	}
+	cert, certSet, err := ssfText(block, "clientCertificate")
+	if err != nil {
+		return "", "", err
+	}
+	key, keySet, err := ssfText(block, "clientKey")
+	if err != nil {
+		return "", "", err
+	}
+	if !certSet && !keySet {
+		return "", "", nil
+	}
+	if !certSet || !keySet {
+		return "", "", errCode("config", "ssf.clientCertificate and ssf.clientKey go together: "+
+			"give both, or neither to use the SP key pair")
+	}
+	certPEM, err := material(cert, base, "ssf.clientCertificate")
+	if err != nil {
+		return "", "", err
+	}
+	keyPEM, err := material(key, base, "ssf.clientKey")
+	if err != nil {
+		return "", "", err
+	}
+	if err := requireTLSClientIdentity(certPEM, keyPEM); err != nil {
+		return "", "", err
+	}
+	return certPEM, keyPEM, nil
 }
 
 // ReadConfigFile loads a JSON configuration. Nil overrides are ignored.
