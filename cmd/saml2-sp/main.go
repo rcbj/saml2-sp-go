@@ -199,6 +199,9 @@ func writeMetadata(args map[string]string) error {
 		return err
 	}
 	delete(raw, "idpCa")
+	// The metadata carries the SAML key pair only. The SSF client
+	// certificate may not exist yet: the realm issues it later in this run.
+	delete(raw, "ssf")
 	if args["entity-id"] != "" {
 		raw["entityId"] = args["entity-id"]
 	}

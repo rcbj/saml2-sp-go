@@ -235,8 +235,80 @@ func secureFrom(overrides map[string]any) bool {
 	return parsed.Scheme == "https" || parsed.Hostname() == "localhost" || parsed.Hostname() == "127.0.0.1"
 }
 
+var (
+	ssfWaitDeadline time.Time
+	ssfWaitSet      bool
+)
+
+// waitForSsfClientFiles polls until the receiver's certificate files are
+// readable. One deadline per process. A file that never appears is left for
+// FromFile, which reports it. This function does not return its own error.
+func waitForSsfClientFiles() {
+	rawBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		return
+	}
+	var raw map[string]any
+	if json.Unmarshal(rawBytes, &raw) != nil {
+		return
+	}
+	if signals, ok := raw["signals"].(bool); ok && !signals {
+		return
+	}
+	ssf, _ := raw["ssf"].(map[string]any)
+	if ssf == nil {
+		return
+	}
+	base := filepath.Dir(configPath)
+	var paths []string
+	for _, member := range []string{"clientKey", "clientCertificate"} {
+		value, _ := ssf[member].(string)
+		if value == "" {
+			continue
+		}
+		text := strings.TrimPrefix(value, "file:")
+		if text == "" || strings.Contains(text, "-----BEGIN") || strings.HasPrefix(text, "env:") {
+			continue
+		}
+		path := text
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(base, path)
+		}
+		paths = append(paths, path)
+	}
+	if len(paths) == 0 {
+		return
+	}
+	if !ssfWaitSet {
+		seconds := 30.0
+		if env := os.Getenv("SSF_CLIENT_WAIT_SECONDS"); env != "" {
+			if parsed, convErr := strconv.ParseFloat(env, 64); convErr == nil {
+				seconds = parsed
+			}
+		}
+		if seconds < 0 || seconds != seconds {
+			seconds = 0
+		}
+		ssfWaitDeadline = time.Now().Add(time.Duration(seconds * float64(time.Second)))
+		ssfWaitSet = true
+	}
+	for _, path := range paths {
+		for {
+			info, statErr := os.Stat(path)
+			if statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				break
+			}
+			if !time.Now().Before(ssfWaitDeadline) {
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+}
+
 func provider() (*saml.ServiceProvider, error) {
 	spOnce.Do(func() {
+		waitForSsfClientFiles()
 		spValue, spErr = saml.FromFile(configPath, portOverrides(), nil)
 		if spErr != nil {
 			return
