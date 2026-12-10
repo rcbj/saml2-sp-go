@@ -20,7 +20,7 @@ A decision is a Permit, a Deny, or Unavailable. Unavailable (no policy held yet,
 
 ## Before you start
 
-The service needs an iya-sts release that speaks the embedded PEP. `$API` below is `https://<host>/realm/<realm>/admin-api` (or `https://<host>/admin-api` for the default realm). `scripts/configure_iya_sts.py --pep` does steps 2 to 6 for the demo. `--pep` with no value is `local`. `--pep central` selects the other mode. `--pep-name` defaults to `pep-saml-demo`.
+The service needs an iya-sts release that speaks the embedded PEP. `$API` below is `https://<host>/realm/<realm>/admin-api` (or `https://<host>/admin-api` for the default realm). `scripts/configure_iya_sts.py --pep` does steps 2 to 6 for the demo. `--pep` with no value is `local`. `--pep central` selects the other mode. `--pep-name` defaults to `pep-saml2-sp-go-demo`.
 
 ### 1. Register the application
 
@@ -70,7 +70,7 @@ A `pep` section is off only when it is absent or JSON null. A section that names
 
 ```json
 "pep": {
-  "name": "pep-saml-demo",
+  "name": "pep-saml2-sp-go-demo",
   "mode": "local",
   "assertionKey": "generated/pep-key.pem"
 }
