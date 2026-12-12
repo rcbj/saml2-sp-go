@@ -37,13 +37,41 @@ var jwsAlgs = map[string]jwsAlg{
 	"ES256":   {crypto.SHA256, "EC", false, true, 32},
 	"ES384":   {crypto.SHA384, "EC", false, true, 48},
 	"ES512":   {crypto.SHA512, "EC", false, true, 66},
+	"ES256K":  {crypto.SHA256, "EC", false, true, 32},
 	"EdDSA":   {0, "OKP", false, false, 0},
 	"Ed25519": {0, "OKP", false, false, 0},
 }
 
-func supportedJWS() string {
-	return "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA, Ed25519"
+// pqJWSAlgs are verified with an AKP key (RFC 9964): ML-DSA (FIPS 204),
+// SLH-DSA (FIPS 205) and composite ML-DSA (draft-ietf-jose-pq-composite-sigs).
+var pqJWSAlgs = []string{
+	"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+	"ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384",
+	"ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
 }
+
+func init() {
+	for _, alg := range pqJWSAlgs {
+		jwsAlgs[alg] = jwsAlg{0, "AKP", false, false, 0}
+	}
+}
+
+// supportedJWSAlgs are the algorithms a Security Event Token may use.
+var supportedJWSAlgs = []string{
+	"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "ES256K", "EdDSA", "Ed25519",
+	"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+	"ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384",
+	"ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
+}
+
+func supportedJWS() string {
+	return strings.Join(supportedJWSAlgs, ", ")
+}
+
+// minRSABits is the smallest RSA modulus a signature is accepted from.
+const minRSABits = 2048
+
+var curveAlg = map[elliptic.Curve]string{elliptic.P256(): "ES256", elliptic.P384(): "ES384", elliptic.P521(): "ES512"}
 
 var b64urlRE = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
 
@@ -93,6 +121,20 @@ func keyForJWK(jwk map[string]any) (any, error) {
 	case "EC":
 		var curve elliptic.Curve
 		switch stringOf(jwk["crv"]) {
+		case "secp256k1":
+			xBytes, err := b64urlDecode(stringOf(jwk["x"]), "key")
+			if err != nil {
+				return nil, err
+			}
+			yBytes, err := b64urlDecode(stringOf(jwk["y"]), "key")
+			if err != nil {
+				return nil, err
+			}
+			key, err := secp256k1FromXY(xBytes, yBytes)
+			if err != nil {
+				return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: "+err.Error())
+			}
+			return key, nil
 		case "P-256":
 			curve = elliptic.P256()
 		case "P-384":
@@ -116,47 +158,65 @@ func keyForJWK(jwk map[string]any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(raw) != ed25519.PublicKeySize {
-			return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: bad OKP length")
+		switch stringOf(jwk["crv"]) {
+		case "Ed25519":
+			if len(raw) != ed25519.PublicKeySize {
+				return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: bad OKP length")
+			}
+			return ed25519.PublicKey(raw), nil
+		case "Ed448":
+			key, err := ed448FromX(raw)
+			if err != nil {
+				return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: "+err.Error())
+			}
+			return key, nil
+		default:
+			return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: unsupported curve")
 		}
-		return ed25519.PublicKey(raw), nil
+	case "AKP":
+		key, err := akpFromJWK(jwk)
+		if err != nil {
+			return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: "+err.Error())
+		}
+		return key, nil
 	default:
 		return nil, errCode("signature", "the transmitter's key "+stringOf(jwk["kid"])+" cannot be read: unsupported kty "+kty)
 	}
 }
 
-func verifyJWS(key any, spec jwsAlg, data, sig []byte) bool {
-	if spec.hash == 0 {
-		pub, ok := key.(ed25519.PublicKey)
-		if !ok {
+func verifyJWS(key any, alg string, spec jwsAlg, data, sig []byte) bool {
+	switch pub := key.(type) {
+	case ed25519.PublicKey:
+		return (alg == "EdDSA" || alg == "Ed25519") && ed25519.Verify(pub, data, sig)
+	case ed448PublicKey:
+		// EdDSA runs the curve the key names (RFC 8037); Ed25519 only Ed25519.
+		return alg == "EdDSA" && verifyEd448(pub, data, sig)
+	case *secp256k1PublicKey:
+		return alg == "ES256K" && verifyES256K(pub, data, sig)
+	case *akpPublicKey:
+		return verifyAKP(pub, alg, data, sig)
+	case *ecdsa.PublicKey:
+		if curveAlg[pub.Curve] != alg {
 			return false
 		}
-		return ed25519.Verify(pub, data, sig)
-	}
-	sum := jwsHash(spec.hash)
-	sum.Write(data)
-	digest := sum.Sum(nil)
-	if spec.pss {
-		pub, ok := key.(*rsa.PublicKey)
-		if !ok {
+		sum := jwsHash(spec.hash)
+		sum.Write(data)
+		// Fixed-width r || s (RFC 7518 3.4), never DER.
+		return verifyECDSARaw(pub, sum.Sum(nil), sig)
+	case *rsa.PublicKey:
+		if spec.kty != "RSA" || pub.N.BitLen() < minRSABits {
 			return false
 		}
-		return rsa.VerifyPSS(pub, spec.hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: spec.hash}) == nil
-	}
-	if spec.p1363 {
-		pub, ok := key.(*ecdsa.PublicKey)
-		if !ok || len(sig) != spec.size*2 {
-			return false
+		sum := jwsHash(spec.hash)
+		sum.Write(data)
+		digest := sum.Sum(nil)
+		if spec.pss {
+			return rsa.VerifyPSS(pub, spec.hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: spec.hash}) == nil
 		}
-		r := new(big.Int).SetBytes(sig[:spec.size])
-		s := new(big.Int).SetBytes(sig[spec.size:])
-		return ecdsa.Verify(pub, digest, r, s)
-	}
-	pub, ok := key.(*rsa.PublicKey)
-	if !ok {
+		return rsa.VerifyPKCS1v15(pub, spec.hash, digest, sig) == nil
+	default:
 		return false
 	}
-	return rsa.VerifyPKCS1v15(pub, spec.hash, digest, sig) == nil
 }
 
 // VerifyCompactJWS checks a Security Event Token against the transmitter's keys.
@@ -207,7 +267,8 @@ func VerifyCompactJWS(token string, keys []map[string]any) (map[string]any, map[
 		if kid != "" && stringOf(key["kid"]) != kid {
 			continue
 		}
-		if stringOf(key["kty"]) != spec.kty {
+		// The key type, curve and (for AKP) bound algorithm must fit alg.
+		if !jwkFitsAlg(alg, key) {
 			continue
 		}
 		if use := stringOf(key["use"]); use != "" && use != "sig" {
@@ -235,7 +296,7 @@ func VerifyCompactJWS(token string, keys []map[string]any) (map[string]any, map[
 		if err != nil {
 			continue
 		}
-		if verifyJWS(key, spec, data, signature) {
+		if verifyJWS(key, alg, spec, data, signature) {
 			return headerObj, payloadObj, nil
 		}
 	}

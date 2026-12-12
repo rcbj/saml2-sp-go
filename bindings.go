@@ -187,8 +187,7 @@ func readRedirect(rawQuery, param string, certs []*x509.Certificate) (*redirectM
 	if err != nil {
 		return nil, err
 	}
-	hashID, ok := signatureAlgs[sigAlg]
-	if !ok {
+	if _, ok := xmlSignatureMethods[sigAlg]; !ok {
 		shown := sigAlg
 		if shown == "" {
 			shown = "(no SigAlg)"
@@ -209,15 +208,8 @@ func readRedirect(rawQuery, param string, certs []*x509.Certificate) (*redirectM
 	if err != nil {
 		return nil, errCause("signature", "the query string signature does not verify against the identity provider's certificate", err)
 	}
-	sum := hashNew(hashID)
-	sum.Write(data)
-	digest := sum.Sum(nil)
 	for _, cert := range certs {
-		pub, ok := cert.PublicKey.(*rsa.PublicKey)
-		if !ok {
-			continue
-		}
-		if rsa.VerifyPKCS1v15(pub, hashID, digest, sigBytes) == nil {
+		if verifyXMLSignatureValue(sigAlg, cert, data, sigBytes) {
 			return &redirectMessage{XML: string(inflated), RelayState: relay, Signed: true}, nil
 		}
 	}

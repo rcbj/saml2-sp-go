@@ -8,7 +8,7 @@ Go service provider for SAML 2.0 Web Browser SSO, plus a Shared Signals poll rec
 
 `signals` omitted or `true` keeps the receiver available and is omitted from the resolved configuration. `false` does not start a receiver and does not require transmitter metadata, and the resolved configuration includes `signals: false`. A non-boolean fails with `signals must be true or false`. The flag does not change the AuthnRequest: SAML does not send OAuth scopes.
 
-Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. HTTP-Redirect query signatures use RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate.
+Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. The SP signs its HTTP-Redirect queries with RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`) and verifies the identity provider's with any method under *Signature algorithms*. Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate.
 
 ## Tests
 
@@ -45,6 +45,10 @@ With an `ssf` block and without `"signals": false`, the demo starts one poll rec
 ## Plain http (#7)
 
 `send` in `http.go` is the one place every fetch goes through (metadata URL, `ArtifactResolve`, SSF configuration, JWKS, stream and poll). It refuses plain `http://` to a host that is not loopback (`127.0.0.0/8`, `::1`, `localhost`) before `http.NewRequest`, and its `CheckRedirect` refuses a redirect to one, naming only the scheme and host[:port] under the fetch's own code; userinfo is never loopback. Before that, `send` refuses any URL (https too) containing whitespace or a control character, without repeating it. No opt-out. `plain_http_test.go` covers each fetch on `http://example.com` and on `http://0.0.0.0:<port>` (which reaches a 127.0.0.1 listener on Linux, so a zero accept count proves no connection), userinfo, loopback still working, redirects (to `0.0.0.0`, and from loopback http and from https to `http://example.com`), whitespace and control characters, and https to a closed port failing as a connection error.
+
+## Signature algorithms
+
+`sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries), `sigxml.go` the XML SignatureMethod table and `verifyXMLSignatureValue`. `jwkFitsAlg` decides which JWKs may verify an algorithm. A new algorithm goes on the allow-list only with a vector in `testdata/sig-interop` that verifies; `sig_vectors_test.go` fails otherwise. README *Signature algorithms* lists them.
 
 ## Releases
 
