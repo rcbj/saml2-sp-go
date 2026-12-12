@@ -8,7 +8,7 @@ Go service provider for SAML 2.0 Web Browser SSO, plus a Shared Signals poll rec
 
 `signals` omitted or `true` keeps the receiver available and is omitted from the resolved configuration. `false` does not start a receiver and does not require transmitter metadata, and the resolved configuration includes `signals: false`. A non-boolean fails with `signals must be true or false`. The flag does not change the AuthnRequest: SAML does not send OAuth scopes.
 
-Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. The SP signs its HTTP-Redirect queries with RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`) and verifies the identity provider's with any XML method in README [Signature algorithms](README.md#signature-algorithms). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate.
+Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. The SP signs its HTTP-Redirect queries with RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`) and verifies the identity provider's with the same rules as XML signatures (README [Signature algorithms](README.md#signature-algorithms)): the same method set, the key type bound to the method, RSA of 2048 bits or more. Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate.
 
 ## Tests
 
