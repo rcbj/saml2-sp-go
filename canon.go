@@ -17,12 +17,6 @@ import (
 	dsig "github.com/russellhaering/goxmldsig"
 )
 
-var signatureAlgs = map[string]crypto.Hash{
-	rsaSHA256: crypto.SHA256,
-	rsaSHA384: crypto.SHA384,
-	rsaSHA512: crypto.SHA512,
-}
-
 var digestAlgs = map[string]crypto.Hash{
 	digest256: crypto.SHA256,
 	digest384: crypto.SHA384,
@@ -138,7 +132,11 @@ func applyTransforms(el, signature *etree.Element, transforms []*etree.Element) 
 			data = nil
 		}
 		if alg == enveloped {
-			copied := node.Copy()
+			// The copy keeps the namespaces in scope from the element's
+			// ancestors: inclusive Canonical XML 1.0 (used when no c14n
+			// Transform follows, XMLDSig 4.4.3.2) serializes them, and
+			// exclusive c14n drops the ones not visibly used.
+			copied := cloneForC14N(node)
 			original := ""
 			if values := children(signature, nsDsig, "SignatureValue"); len(values) > 0 {
 				original = strings.ReplaceAll(compactText(values[0]), " ", "")
@@ -202,9 +200,8 @@ func verifySigned(el *etree.Element, certs []*x509.Certificate, what string) (st
 		return "", errCode("signature", what+"'s signature uses the canonicalization "+orNone(c14nAlg)+", which is refused")
 	}
 	sigAlg := algorithmOf(signedInfo, "SignatureMethod")
-	hashID, ok := signatureAlgs[sigAlg]
-	if !ok {
-		return "", errCode("signature", what+"'s signature uses "+orNone(sigAlg)+", which is refused (SHA-1 and non-RSA algorithms are not accepted)")
+	if _, ok := xmlSignatureMethods[sigAlg]; !ok {
+		return "", errCode("signature", what+"'s signature uses "+orNone(sigAlg)+", which is refused (accepted: "+strings.Join(xmlSignatureMethodURIs, ", ")+")")
 	}
 	refs := children(signedInfo, nsDsig, "Reference")
 	if len(refs) != 1 {
@@ -279,13 +276,7 @@ func verifySigned(el *etree.Element, certs []*x509.Certificate, what string) (st
 	}
 	verified := false
 	for _, cert := range certs {
-		pub, ok := cert.PublicKey.(*rsa.PublicKey)
-		if !ok {
-			continue
-		}
-		sum := hashNew(hashID)
-		sum.Write(signedBytes)
-		if rsa.VerifyPKCS1v15(pub, hashID, sum.Sum(nil), sigBytes) == nil {
+		if verifyXMLSignatureValue(sigAlg, cert, signedBytes, sigBytes) {
 			verified = true
 			break
 		}
