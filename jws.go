@@ -87,7 +87,7 @@ func b64urlDecode(value, what string) ([]byte, error) {
 	return out, nil
 }
 
-func jwsHash(id crypto.Hash) hash.Hash {
+func newJWSHash(id crypto.Hash) hash.Hash {
 	switch id {
 	case crypto.SHA384:
 		return sha512.New384()
@@ -199,7 +199,7 @@ func verifyJWS(key any, alg string, spec jwsAlg, data, sig []byte) bool {
 		if curveAlg[pub.Curve] != alg {
 			return false
 		}
-		sum := jwsHash(spec.hash)
+		sum := newJWSHash(spec.hash)
 		sum.Write(data)
 		// Fixed-width r || s (RFC 7518 3.4), never DER.
 		return verifyECDSARaw(pub, sum.Sum(nil), sig)
@@ -207,7 +207,7 @@ func verifyJWS(key any, alg string, spec jwsAlg, data, sig []byte) bool {
 		if spec.kty != "RSA" || pub.N.BitLen() < minRSABits {
 			return false
 		}
-		sum := jwsHash(spec.hash)
+		sum := newJWSHash(spec.hash)
 		sum.Write(data)
 		digest := sum.Sum(nil)
 		if spec.pss {

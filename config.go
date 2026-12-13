@@ -19,12 +19,25 @@ var absoluteURL = regexp.MustCompile(`^https?://`)
 // Config is the configuration with its files read and its defaults filled in.
 // Signals is present only when CAEP and RISC are off. A nil Signals means on.
 type Config struct {
-	EntityID                string
-	AcsURL                  string
-	PrivateKey              *rsa.PrivateKey
-	PrivateKeyPEM           string
-	Certificate             *x509.Certificate
-	CertificatePEM          string
+	EntityID string
+	AcsURL   string
+	// PrivateKey is the signing key when it is RSA, and nil for an EC,
+	// ML-DSA or SLH-DSA key.
+	PrivateKey     *rsa.PrivateKey
+	PrivateKeyPEM  string
+	Certificate    *x509.Certificate
+	CertificatePEM string
+	// SignatureMethod is the XML Signature method URI the service provider
+	// signs with: the key's default, or signatureAlgorithm.
+	SignatureMethod string
+	// EncryptionCertificate is encryptionCertificate (for encryptionKey), or
+	// nil when the signing key also decrypts.
+	EncryptionCertificate    *x509.Certificate
+	EncryptionCertificatePEM string
+	// AllowCBCDecryption admits AES-CBC content (allowCbcDecryption).
+	AllowCBCDecryption      bool
+	signer                  *xmlSigner
+	decryption              []*xmlDecryptKey
 	IdpMetadata             string
 	RequestBinding          string
 	ResponseBinding         string
@@ -201,7 +214,7 @@ func ResolveConfig(config map[string]any, baseDir string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	signer, err := loadPrivateKey(keyPEM)
+	key, err := parseSigningKeyPEM(keyPEM)
 	if err != nil {
 		return nil, errCause("config", "the private key or certificate cannot be read: "+err.Error(), err)
 	}
@@ -209,12 +222,18 @@ func ResolveConfig(config map[string]any, baseDir string) (*Config, error) {
 	if err != nil {
 		return nil, errCause("config", "the private key or certificate cannot be read: "+err.Error(), err)
 	}
-	privateKey, kind := rsaPrivate(signer)
-	if privateKey == nil {
-		return nil, errCode("config", "the private key is "+kind+"; an RSA key is required")
+	method, _ := config["signatureAlgorithm"].(string)
+	signer, err := newXMLSigner(key, certificate, method)
+	if err != nil {
+		return nil, err
 	}
-	if !samePublic(privateKey, certificate) {
-		return nil, errCode("config", "the certificate is not for the private key")
+	privatePEM, err := key.privatePEM()
+	if err != nil {
+		return nil, errCause("config", "the private key cannot be encoded: "+err.Error(), err)
+	}
+	decryption, encCert, err := decryptionKeys(config, base, key)
+	if err != nil {
+		return nil, err
 	}
 	idpMeta, _ := config["idpMetadata"].(string)
 	if strings.TrimSpace(idpMeta) == "" {
@@ -248,8 +267,11 @@ func ResolveConfig(config map[string]any, baseDir string) (*Config, error) {
 	out := &Config{
 		EntityID:                entityID,
 		AcsURL:                  acsURL,
-		PrivateKey:              privateKey,
-		PrivateKeyPEM:           privateKeyPEM(privateKey),
+		PrivateKey:              key.rsa,
+		PrivateKeyPEM:           privatePEM,
+		SignatureMethod:         signer.method,
+		signer:                  signer,
+		decryption:              decryption,
 		Certificate:             certificate,
 		CertificatePEM:          certificatePEM(certificate),
 		IdpMetadata:             idpMeta,
@@ -263,6 +285,17 @@ func ResolveConfig(config map[string]any, baseDir string) (*Config, error) {
 	}
 	if raw, ok := config["wantAssertionsEncrypted"]; ok && raw != nil {
 		out.WantAssertionsEncrypted = boolOr(raw, false)
+	}
+	if encCert != nil {
+		out.EncryptionCertificate = encCert
+		out.EncryptionCertificatePEM = certificatePEM(encCert)
+	}
+	if raw, ok := config["allowCbcDecryption"]; ok && raw != nil {
+		allow, isBool := raw.(bool)
+		if !isBool {
+			return nil, errCode("config", "allowCbcDecryption must be true or false")
+		}
+		out.AllowCBCDecryption = allow
 	}
 	if raw, ok := config["allowUnsolicited"]; ok && raw != nil {
 		out.AllowUnsolicited = boolOr(raw, false)
@@ -419,4 +452,47 @@ func absPath(path string) string {
 		return path
 	}
 	return abs
+}
+
+// decryptionKeys are the keys an encrypted assertion is tried with:
+// encryptionKey (RSA of 2048 bits or more, EC P-256/P-384/P-521, or
+// ML-KEM-512/768/1024, with encryptionCertificate), then the signing key when
+// it is RSA or EC.
+func decryptionKeys(config map[string]any, base string, signing *signingKey) ([]*xmlDecryptKey, *x509.Certificate, error) {
+	var keys []*xmlDecryptKey
+	var encCert *x509.Certificate
+	keyText, hasKey := config["encryptionKey"].(string)
+	certText, hasCert := config["encryptionCertificate"].(string)
+	if hasKey != hasCert {
+		return nil, nil, errCode("config", "encryptionKey and encryptionCertificate go together")
+	}
+	if hasKey {
+		keyPEM, err := material(keyText, base, "encryptionKey")
+		if err != nil {
+			return nil, nil, err
+		}
+		certPEM, err := material(certText, base, "encryptionCertificate")
+		if err != nil {
+			return nil, nil, err
+		}
+		key, err := parseXMLDecryptKey(keyPEM)
+		if err != nil {
+			return nil, nil, errCause("config", "encryptionKey cannot be used: "+err.Error(), err)
+		}
+		cert, err := loadCertificate(certPEM)
+		if err != nil {
+			return nil, nil, errCause("config", "encryptionCertificate cannot be read: "+err.Error(), err)
+		}
+		if !key.matchesCertificate(cert) {
+			return nil, nil, errCode("config", "encryptionCertificate is not for encryptionKey")
+		}
+		keys = append(keys, key)
+		encCert = cert
+	}
+	if goKey := signing.goKey(); goKey != nil && (signing.kind == keyKindRSA || signing.kind == keyKindEC) {
+		if key, err := xmlDecryptKeyOf(goKey); err == nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys, encCert, nil
 }

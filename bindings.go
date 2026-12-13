@@ -95,7 +95,15 @@ func inflateRaw(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// redirectQuery signs with an RSA key, rsa-sha256 (the tests' identity
+// provider).
 func redirectQuery(param, xml string, relayState *string, key *rsa.PrivateKey) (string, error) {
+	return redirectQueryWith(param, xml, relayState, rsaSHA256Signer(key, nil))
+}
+
+// redirectQueryWith builds the HTTP-Redirect query and signs the octets as
+// sent (still percent-encoded): param, RelayState, SigAlg.
+func redirectQueryWith(param, xml string, relayState *string, signer *xmlSigner) (string, error) {
 	deflated, err := deflateRaw([]byte(xml))
 	if err != nil {
 		return "", errCause("binding", "the message could not be deflated", err)
@@ -105,10 +113,9 @@ func redirectQuery(param, xml string, relayState *string, key *rsa.PrivateKey) (
 	if relayState != nil {
 		parts = append(parts, "RelayState="+uriEscape(*relayState))
 	}
-	parts = append(parts, "SigAlg="+uriEscape(rsaSHA256))
+	parts = append(parts, "SigAlg="+uriEscape(signer.method))
 	signed := strings.Join(parts, "&")
-	sum := sha256Sum([]byte(signed))
-	sig, err := rsa.SignPKCS1v15(nil, key, crypto.SHA256, sum)
+	sig, err := signer.signOctets([]byte(signed))
 	if err != nil {
 		return "", errCause("signature", "the query string could not be signed", err)
 	}

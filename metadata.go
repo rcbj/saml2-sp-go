@@ -11,13 +11,6 @@ import (
 	"github.com/beevik/etree"
 )
 
-var encryptionMethods = []string{
-	"http://www.w3.org/2009/xmlenc11#aes256-gcm",
-	"http://www.w3.org/2009/xmlenc11#aes128-gcm",
-	"http://www.w3.org/2009/xmlenc11#rsa-oaep",
-	"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
-}
-
 // ReadIDPMetadata reads an identity provider's metadata document.
 func ReadIDPMetadata(xml string) (*IdpMetadata, error) {
 	return readIDPMetadata(xml, "")
@@ -25,7 +18,41 @@ func ReadIDPMetadata(xml string) (*IdpMetadata, error) {
 
 // MetadataDocument is this service provider's metadata, without contacting the identity provider.
 func MetadataDocument(cfg *Config) string {
-	return writeSPMetadata(cfg.EntityID, cfg.AcsURL, cfg.Certificate, cfg.WantAssertionsSigned, cfg.NameIDFormat)
+	encCert, methods := metadataEncryption(cfg)
+	return writeSPMetadata(cfg.EntityID, cfg.AcsURL, cfg.Certificate, encCert, methods, cfg.WantAssertionsSigned, cfg.NameIDFormat)
+}
+
+// metadataEncryption is the certificate the encryption KeyDescriptor
+// publishes and the md:EncryptionMethod list, which names exactly what this
+// service provider decrypts with that key: the content ciphers (AES-CBC only
+// with allowCbcDecryption) and the key's transport. The certificate is
+// encryptionCertificate when it is RSA or ML-KEM, else the signing
+// certificate when that key is RSA. An EC encryptionCertificate is not
+// published: iya-sts refuses SP metadata with an EC encryption key until
+// rcbj/iya-sts#2710, so it is registered as samlEncryptionCertificate
+// instead. No certificate: no encryption KeyDescriptor.
+func metadataEncryption(cfg *Config) (*x509.Certificate, []string) {
+	var key *xmlDecryptKey
+	var cert *x509.Certificate
+	if cfg.EncryptionCertificate != nil && len(cfg.decryption) > 0 && cfg.decryption[0].kind != "ec" {
+		key, cert = cfg.decryption[0], cfg.EncryptionCertificate
+	} else {
+		for _, k := range cfg.decryption {
+			if k.kind == "rsa" && k.matchesCertificate(cfg.Certificate) {
+				key, cert = k, cfg.Certificate
+			}
+		}
+	}
+	if key == nil {
+		return nil, nil
+	}
+	var methods []string
+	for _, c := range xencContentCiphers {
+		if xencCiphers[c].gcm || cfg.AllowCBCDecryption {
+			methods = append(methods, c)
+		}
+	}
+	return cert, append(methods, key.keyTransports()...)
 }
 
 // IdpMetadata is the identity provider material this service provider needs.
@@ -160,19 +187,17 @@ func readIDPMetadata(xml string, entityID string) (*IdpMetadata, error) {
 	}, nil
 }
 
-func writeSPMetadata(entityID, acsURL string, cert *x509.Certificate, wantAssertionsSigned bool, nameIDFormat string) string {
-	certBody := pemBody(certificatePEM(cert))
-	keyInfo := "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + certBody + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"
-	var methods strings.Builder
-	for _, method := range encryptionMethods {
-		methods.WriteString("\n      <md:EncryptionMethod Algorithm=\"" + method + "\"/>")
+func writeSPMetadata(entityID, acsURL string, cert, encCert *x509.Certificate, encMethods []string, wantAssertionsSigned bool, nameIDFormat string) string {
+	keyInfo := func(c *x509.Certificate) string {
+		return "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + pemBody(certificatePEM(c)) + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"
 	}
-	key := func(use string) string {
-		extra := ""
-		if use == "encryption" {
-			extra = methods.String()
+	descriptors := "    <md:KeyDescriptor use=\"signing\">\n      " + keyInfo(cert) + "\n    </md:KeyDescriptor>"
+	if encCert != nil {
+		var methods strings.Builder
+		for _, method := range encMethods {
+			methods.WriteString("\n      <md:EncryptionMethod Algorithm=\"" + method + "\"/>")
 		}
-		return "    <md:KeyDescriptor use=\"" + use + "\">\n      " + keyInfo + extra + "\n    </md:KeyDescriptor>"
+		descriptors += "\n    <md:KeyDescriptor use=\"encryption\">\n      " + keyInfo(encCert) + methods.String() + "\n    </md:KeyDescriptor>"
 	}
 	nameID := ""
 	if nameIDFormat != "" {
@@ -186,8 +211,7 @@ func writeSPMetadata(entityID, acsURL string, cert *x509.Certificate, wantAssert
 	return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
 		"<md:EntityDescriptor xmlns:md=\"" + nsMd + "\" xmlns:ds=\"" + nsDsig + "\" entityID=\"" + escapeXML(entityID) + "\">\n" +
 		"  <md:SPSSODescriptor protocolSupportEnumeration=\"" + nsSamlp + "\" AuthnRequestsSigned=\"true\" WantAssertionsSigned=\"" + want + "\">\n" +
-		key("signing") + "\n" +
-		key("encryption") + nameID + "\n" +
+		descriptors + nameID + "\n" +
 		"    <md:AssertionConsumerService Binding=\"" + bindingPost + "\" Location=\"" + acs + "\" index=\"0\" isDefault=\"true\"/>\n" +
 		"    <md:AssertionConsumerService Binding=\"" + bindingRedirect + "\" Location=\"" + acs + "\" index=\"1\"/>\n" +
 		"    <md:AssertionConsumerService Binding=\"" + bindingArtifact + "\" Location=\"" + acs + "\" index=\"2\"/>\n" +

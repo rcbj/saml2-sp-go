@@ -6,7 +6,6 @@ package saml
 import (
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -41,13 +40,19 @@ func (k KeyPair) ValidTo() string {
 	return strings.ReplaceAll(stamp, " 0", "  ")
 }
 
-// CreateSelfSignedKeyPair writes an RSA key and a self-signed certificate.
+// CreateSelfSignedKeyPair writes an RSA key (2048 bits or more; 3072 by
+// default, the size iya-sts requires in product mode) and a self-signed
+// certificate. For an EC, ML-DSA, SLH-DSA or ML-KEM key use OpenSSL 3.5
+// (README, Signed by the library and Encryption algorithms).
 func CreateSelfSignedKeyPair(commonName string, days, bits int) (*KeyPair, error) {
 	if days <= 0 {
 		days = 1095
 	}
 	if bits == 0 {
 		bits = 3072
+	}
+	if bits < xmlMinRSABits {
+		return nil, fmt.Errorf("an RSA key of %d bits is too small; at least %d are required", bits, xmlMinRSABits)
 	}
 	key, err := rsa.GenerateKey(rand.Reader, bits)
 	if err != nil {
@@ -125,19 +130,6 @@ func privateKeyPEM(key *rsa.PrivateKey) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 }
 
-func rsaPrivate(key crypto.Signer) (*rsa.PrivateKey, string) {
-	switch k := key.(type) {
-	case *rsa.PrivateKey:
-		return k, ""
-	case *ecdsa.PrivateKey:
-		return nil, "ec"
-	case ed25519.PrivateKey:
-		return nil, "ed25519"
-	default:
-		return nil, fmt.Sprintf("%T", key)
-	}
-}
-
 func requireTLSClientIdentity(certPEM, keyPEM string) error {
 	refuse := func(err error) error {
 		detail := "no certificate"
@@ -163,14 +155,6 @@ func requireTLSClientIdentity(certPEM, keyPEM string) error {
 	default:
 		return refuse(fmt.Errorf("the key is not RSA or EC"))
 	}
-}
-
-func samePublic(key *rsa.PrivateKey, cert *x509.Certificate) bool {
-	pub, ok := cert.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		return false
-	}
-	return key.N.Cmp(pub.N) == 0 && key.E == pub.E
 }
 
 func certDERBody(cert *x509.Certificate) string {
