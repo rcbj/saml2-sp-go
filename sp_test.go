@@ -387,9 +387,20 @@ func TestRefusesADoctype(t *testing.T) {
 
 func TestDecryptsAnEncryptedAssertion(t *testing.T) {
 	sp := mustSP(t, nil, "")
+	cbc := mustSP(t, map[string]any{"allowCbcDecryption": true}, "")
 	for _, cipherName := range []string{"aes-256-gcm", "aes-128-cbc"} {
 		made, _ := signedAssertion(assertionOpt{inResponseTo: "_r"})
-		who, err := postACS(sp, responseXML(responseOpt{inResponseTo: "_r", sign: true, assertion: encryptAssertion(made, cipherName, "", ""), hasAssertion: true}), "_r", nil)
+		target := sp
+		if cipherName == "aes-128-cbc" {
+			// CBC is refused unless allowCbcDecryption is on.
+			_, err := postACS(sp, responseXML(responseOpt{inResponseTo: "_r", sign: true, assertion: encryptAssertion(made, cipherName, "", ""), hasAssertion: true}), "_r", nil)
+			if err == nil || !strings.Contains(err.Error(), "AES-CBC is refused") {
+				t.Fatalf("CBC without allowCbcDecryption: %v", err)
+			}
+			target = cbc
+			made, _ = signedAssertion(assertionOpt{inResponseTo: "_r"})
+		}
+		who, err := postACS(target, responseXML(responseOpt{inResponseTo: "_r", sign: true, assertion: encryptAssertion(made, cipherName, "", ""), hasAssertion: true}), "_r", nil)
 		if err != nil || who.NameID != "alice-1234" || !who.Encrypted {
 			t.Fatalf("%s %v %+v", cipherName, err, who)
 		}

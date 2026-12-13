@@ -181,7 +181,7 @@ func (sp *ServiceProvider) Login(opt LoginOptions) (*LoginRequest, error) {
 	}
 	passive := ""
 	if opt.IsPassive {
-		passive = ` Is passive="true"`
+		passive = ` IsPassive="true"`
 	}
 	subject := ""
 	if opt.SubjectHint != nil {
@@ -198,7 +198,7 @@ func (sp *ServiceProvider) Login(opt LoginOptions) (*LoginRequest, error) {
 	protocol := map[string]string{"post": bindingPost, "redirect": bindingRedirect, "artifact": bindingArtifact}[response]
 	xml := `<samlp:AuthnRequest xmlns:samlp="` + nsSamlp + `" xmlns:saml="` + nsSaml + `" ID="` + elementID + `" Version="2.0" IssueInstant="` + iso(time.Time{}) + `" Destination="` + escapeXML(destination) + `" AssertionConsumerServiceURL="` + escapeXML(sp.Config.AcsURL) + `" ProtocolBinding="` + protocol + `"` + force + passive + `><saml:Issuer>` + escapeXML(sp.Config.EntityID) + `</saml:Issuer>` + subject + policy + `</samlp:AuthnRequest>`
 	if binding == "redirect" {
-		query, err := redirectQuery("SAMLRequest", xml, opt.RelayState, sp.Config.PrivateKey)
+		query, err := redirectQueryWith("SAMLRequest", xml, opt.RelayState, sp.Config.signer)
 		if err != nil {
 			return nil, err
 		}
@@ -208,7 +208,7 @@ func (sp *ServiceProvider) Login(opt LoginOptions) (*LoginRequest, error) {
 		}
 		return &LoginRequest{ID: elementID, Binding: binding, ResponseBinding: response, URL: destination + join + query, XML: xml}, nil
 	}
-	signed, err := signEnveloped(xml, elementID, sp.Config.PrivateKey, sp.Config.Certificate)
+	signed, err := signEnvelopedWith(xml, elementID, sp.Config.signer)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (sp *ServiceProvider) Acs(method, rawURL string, body any, requestIDs []str
 		AcsURL:                  sp.Config.AcsURL,
 		IdpEntityID:             idp.EntityID,
 		IdpCertificates:         idp.Certs,
-		DecryptionKey:           sp.Config.PrivateKey,
+		Decryption:              xmlDecryptOptions{keys: sp.Config.decryption, allowCBC: sp.Config.AllowCBCDecryption},
 		ClockSkewMS:             sp.Config.ClockSkewMS,
 		WantAssertionsSigned:    sp.Config.WantAssertionsSigned,
 		WantAssertionsEncrypted: sp.Config.WantAssertionsEncrypted,
@@ -262,8 +262,7 @@ func (sp *ServiceProvider) Acs(method, rawURL string, body any, requestIDs []str
 			ArtifactResolutionServices: idp.ArtifactResolutionServices,
 			FirstARS:                   idp.firstARS,
 			IdpCertificates:            idp.Certs,
-			Key:                        sp.Config.PrivateKey,
-			Certificate:                sp.Config.Certificate,
+			Signer:                     sp.Config.signer,
 			TLS:                        sp.tls(),
 		})
 		if err != nil {
