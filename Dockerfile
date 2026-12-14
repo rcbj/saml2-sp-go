@@ -19,6 +19,8 @@ COPY go.mod go.sum ./
 # links iya-pep-go) and with it (the PEP tests, none skipped).
 RUN go mod download
 COPY *.go ./
+# The signature interop vectors sig_vectors_test.go reads.
+COPY testdata testdata
 COPY cmd cmd
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json

@@ -17,12 +17,6 @@ import (
 	dsig "github.com/russellhaering/goxmldsig"
 )
 
-var signatureAlgs = map[string]crypto.Hash{
-	rsaSHA256: crypto.SHA256,
-	rsaSHA384: crypto.SHA384,
-	rsaSHA512: crypto.SHA512,
-}
-
 var digestAlgs = map[string]crypto.Hash{
 	digest256: crypto.SHA256,
 	digest384: crypto.SHA384,
@@ -138,7 +132,11 @@ func applyTransforms(el, signature *etree.Element, transforms []*etree.Element) 
 			data = nil
 		}
 		if alg == enveloped {
-			copied := node.Copy()
+			// The copy keeps the namespaces in scope from the element's
+			// ancestors: inclusive Canonical XML 1.0 (used when no c14n
+			// Transform follows, XMLDSig 4.4.3.2) serializes them, and
+			// exclusive c14n drops the ones not visibly used.
+			copied := cloneForC14N(node)
 			original := ""
 			if values := children(signature, nsDsig, "SignatureValue"); len(values) > 0 {
 				original = strings.ReplaceAll(compactText(values[0]), " ", "")
@@ -202,9 +200,8 @@ func verifySigned(el *etree.Element, certs []*x509.Certificate, what string) (st
 		return "", errCode("signature", what+"'s signature uses the canonicalization "+orNone(c14nAlg)+", which is refused")
 	}
 	sigAlg := algorithmOf(signedInfo, "SignatureMethod")
-	hashID, ok := signatureAlgs[sigAlg]
-	if !ok {
-		return "", errCode("signature", what+"'s signature uses "+orNone(sigAlg)+", which is refused (SHA-1 and non-RSA algorithms are not accepted)")
+	if _, ok := xmlSignatureMethods[sigAlg]; !ok {
+		return "", errCode("signature", what+"'s signature uses "+orNone(sigAlg)+", which is refused (accepted: "+strings.Join(xmlSignatureMethodURIs, ", ")+")")
 	}
 	refs := children(signedInfo, nsDsig, "Reference")
 	if len(refs) != 1 {
@@ -279,13 +276,7 @@ func verifySigned(el *etree.Element, certs []*x509.Certificate, what string) (st
 	}
 	verified := false
 	for _, cert := range certs {
-		pub, ok := cert.PublicKey.(*rsa.PublicKey)
-		if !ok {
-			continue
-		}
-		sum := hashNew(hashID)
-		sum.Write(signedBytes)
-		if rsa.VerifyPKCS1v15(pub, hashID, sum.Sum(nil), sigBytes) == nil {
+		if verifyXMLSignatureValue(sigAlg, cert, signedBytes, sigBytes) {
 			verified = true
 			break
 		}
@@ -340,7 +331,15 @@ func itoa(n int) string {
 	return string(b[i:])
 }
 
+// signEnveloped signs with an RSA key, rsa-sha256 (the tests' identity
+// provider).
 func signEnveloped(xml, elementID string, key *rsa.PrivateKey, cert *x509.Certificate) (string, error) {
+	return signEnvelopedWith(xml, elementID, rsaSHA256Signer(key, cert))
+}
+
+// signEnvelopedWith adds an enveloped signature to the element with
+// elementID: exclusive C14N, one Reference, the method's digest.
+func signEnvelopedWith(xml, elementID string, signer *xmlSigner) (string, error) {
 	root, err := parseXML(xml, "the message to sign")
 	if err != nil {
 		return "", err
@@ -353,33 +352,34 @@ func signEnveloped(xml, elementID string, key *rsa.PrivateKey, cert *x509.Certif
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(reference)
-	digest := base64.StdEncoding.EncodeToString(sum[:])
-	signature := signatureElement(elementID, digest, cert)
+	spec := xmlSignSpecs[signer.method]
+	h := spec.digest.New()
+	h.Write(reference)
+	digest := base64.StdEncoding.EncodeToString(h.Sum(nil))
+	signature := signatureElement(elementID, digest, signer.method, spec.digestURI, signer.cert)
 	insertAfterIssuer(target, signature)
 	signedInfo := children(signature, nsDsig, "SignedInfo")[0]
 	signedBytes, err := canonicalize(signedInfo, excC14N, "")
 	if err != nil {
 		return "", err
 	}
-	hashed := sha256.Sum256(signedBytes)
-	sig, err := rsa.SignPKCS1v15(nil, key, crypto.SHA256, hashed[:])
+	sig, err := signer.signOctets(signedBytes)
 	if err != nil {
-		return "", errCause("signature", "the message could not be signed", err)
+		return "", err
 	}
 	children(signature, nsDsig, "SignatureValue")[0].SetText(base64.StdEncoding.EncodeToString(sig))
 	return serialize(root), nil
 }
 
-func signatureElement(elementID, digest string, cert *x509.Certificate) *etree.Element {
+func signatureElement(elementID, digest, method, digestURI string, cert *x509.Certificate) *etree.Element {
 	sig := etree.NewElement("ds:Signature")
 	sig.CreateAttr("xmlns:ds", nsDsig)
 	signedInfo := sig.CreateElement("ds:SignedInfo")
 	signedInfo.CreateAttr("xmlns:ds", nsDsig)
 	c14n := signedInfo.CreateElement("ds:CanonicalizationMethod")
 	c14n.CreateAttr("Algorithm", excC14N)
-	method := signedInfo.CreateElement("ds:SignatureMethod")
-	method.CreateAttr("Algorithm", rsaSHA256)
+	methodEl := signedInfo.CreateElement("ds:SignatureMethod")
+	methodEl.CreateAttr("Algorithm", method)
 	ref := signedInfo.CreateElement("ds:Reference")
 	ref.CreateAttr("URI", "#"+elementID)
 	transforms := ref.CreateElement("ds:Transforms")
@@ -388,7 +388,7 @@ func signatureElement(elementID, digest string, cert *x509.Certificate) *etree.E
 	exc := transforms.CreateElement("ds:Transform")
 	exc.CreateAttr("Algorithm", excC14N)
 	digestMethod := ref.CreateElement("ds:DigestMethod")
-	digestMethod.CreateAttr("Algorithm", digest256)
+	digestMethod.CreateAttr("Algorithm", digestURI)
 	digestValue := ref.CreateElement("ds:DigestValue")
 	digestValue.SetText(digest)
 	sig.CreateElement("ds:SignatureValue")

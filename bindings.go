@@ -95,7 +95,15 @@ func inflateRaw(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// redirectQuery signs with an RSA key, rsa-sha256 (the tests' identity
+// provider).
 func redirectQuery(param, xml string, relayState *string, key *rsa.PrivateKey) (string, error) {
+	return redirectQueryWith(param, xml, relayState, rsaSHA256Signer(key, nil))
+}
+
+// redirectQueryWith builds the HTTP-Redirect query and signs the octets as
+// sent (still percent-encoded): param, RelayState, SigAlg.
+func redirectQueryWith(param, xml string, relayState *string, signer *xmlSigner) (string, error) {
 	deflated, err := deflateRaw([]byte(xml))
 	if err != nil {
 		return "", errCause("binding", "the message could not be deflated", err)
@@ -105,10 +113,9 @@ func redirectQuery(param, xml string, relayState *string, key *rsa.PrivateKey) (
 	if relayState != nil {
 		parts = append(parts, "RelayState="+uriEscape(*relayState))
 	}
-	parts = append(parts, "SigAlg="+uriEscape(rsaSHA256))
+	parts = append(parts, "SigAlg="+uriEscape(signer.method))
 	signed := strings.Join(parts, "&")
-	sum := sha256Sum([]byte(signed))
-	sig, err := rsa.SignPKCS1v15(nil, key, crypto.SHA256, sum)
+	sig, err := signer.signOctets([]byte(signed))
 	if err != nil {
 		return "", errCause("signature", "the query string could not be signed", err)
 	}
@@ -187,8 +194,7 @@ func readRedirect(rawQuery, param string, certs []*x509.Certificate) (*redirectM
 	if err != nil {
 		return nil, err
 	}
-	hashID, ok := signatureAlgs[sigAlg]
-	if !ok {
+	if _, ok := xmlSignatureMethods[sigAlg]; !ok {
 		shown := sigAlg
 		if shown == "" {
 			shown = "(no SigAlg)"
@@ -209,15 +215,8 @@ func readRedirect(rawQuery, param string, certs []*x509.Certificate) (*redirectM
 	if err != nil {
 		return nil, errCause("signature", "the query string signature does not verify against the identity provider's certificate", err)
 	}
-	sum := hashNew(hashID)
-	sum.Write(data)
-	digest := sum.Sum(nil)
 	for _, cert := range certs {
-		pub, ok := cert.PublicKey.(*rsa.PublicKey)
-		if !ok {
-			continue
-		}
-		if rsa.VerifyPKCS1v15(pub, hashID, digest, sigBytes) == nil {
+		if verifyXMLSignatureValue(sigAlg, cert, data, sigBytes) {
 			return &redirectMessage{XML: string(inflated), RelayState: relay, Signed: true}, nil
 		}
 	}

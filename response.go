@@ -4,7 +4,6 @@
 package saml
 
 import (
-	"crypto/rsa"
 	"crypto/x509"
 	"regexp"
 	"strings"
@@ -49,7 +48,7 @@ type validationContext struct {
 	AcsURL                  string
 	IdpEntityID             string
 	IdpCertificates         []*x509.Certificate
-	DecryptionKey           *rsa.PrivateKey
+	Decryption              xmlDecryptOptions
 	ClockSkewMS             int64
 	WantAssertionsSigned    bool
 	WantAssertionsEncrypted bool
@@ -220,7 +219,7 @@ func validateResponse(received *receivedMessage, ctx *validationContext) (*SamlL
 	wasEncrypted := false
 	if len(encrypted) == 1 {
 		wasEncrypted = true
-		assertionXML, err := decryptElement(encrypted[0], ctx.DecryptionKey)
+		assertionXML, err := decryptElement(encrypted[0], ctx.Decryption)
 		if err != nil {
 			return nil, err
 		}
@@ -282,7 +281,7 @@ func validateResponse(received *receivedMessage, ctx *validationContext) (*SamlL
 		return nil, err
 	}
 	if nameID == nil && encryptedID != nil {
-		xml, err := decryptElement(encryptedID, ctx.DecryptionKey)
+		xml, err := decryptElement(encryptedID, ctx.Decryption)
 		if err != nil {
 			return nil, err
 		}
@@ -422,7 +421,7 @@ func validateResponse(received *receivedMessage, ctx *validationContext) (*SamlL
 	for _, statement := range children(assertion, nsSaml, "AttributeStatement") {
 		var decrypted []*etree.Element
 		for _, enc := range children(statement, nsSaml, "EncryptedAttribute") {
-			xml, err := decryptElement(enc, ctx.DecryptionKey)
+			xml, err := decryptElement(enc, ctx.Decryption)
 			if err != nil {
 				return nil, err
 			}

@@ -5,7 +5,6 @@ package saml
 
 import (
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/base64"
@@ -58,8 +57,7 @@ type artifactInput struct {
 	ArtifactResolutionServices map[int]string
 	FirstARS                   string
 	IdpCertificates            []*x509.Certificate
-	Key                        *rsa.PrivateKey
-	Certificate                *x509.Certificate
+	Signer                     *xmlSigner
 	TLS                        *TLSOptions
 }
 
@@ -82,7 +80,7 @@ func resolveArtifact(data artifactInput) (string, *etree.Element, error) {
 	}
 	elementID := newID()
 	unsigned := `<samlp:ArtifactResolve xmlns:samlp="` + nsSamlp + `" xmlns:saml="` + nsSaml + `" ID="` + elementID + `" Version="2.0" IssueInstant="` + iso(time.Time{}) + `" Destination="` + escapeXML(location) + `"><saml:Issuer>` + escapeXML(data.EntityID) + `</saml:Issuer><samlp:Artifact>` + escapeXML(data.Artifact) + `</samlp:Artifact></samlp:ArtifactResolve>`
-	signed, err := signEnveloped(unsigned, elementID, data.Key, data.Certificate)
+	signed, err := signEnvelopedWith(unsigned, elementID, data.Signer)
 	if err != nil {
 		return "", nil, err
 	}
