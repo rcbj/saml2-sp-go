@@ -298,7 +298,7 @@ func numberOf(value any) float64 {
 func ask(method, path, sid string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, nil)
 	if sid != "" {
-		req.AddCookie(&http.Cookie{Name: "sid", Value: sid})
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: sid})
 	}
 	rec := httptest.NewRecorder()
 	route(rec, req)
