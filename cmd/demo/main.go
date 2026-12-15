@@ -27,6 +27,13 @@ import (
 	"github.com/rcbj/saml2-sp-go"
 )
 
+// Browsers do not separate cookies by port, so two demos on one host must not share a cookie
+// name: each of this demo's is named after the repository.
+const (
+	sessionCookie = "saml2_sp_go_sid"
+	pendingCookie = "saml2_sp_go_pending"
+)
+
 const sessionMS = 8 * time.Hour
 
 var (
@@ -702,7 +709,7 @@ func login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pending := map[string]any{"ids": []string{req.ID}}
-	http.SetCookie(w, makeCookie("saml_pending", seal(pending), acsPath(sp), 600, "None"))
+	http.SetCookie(w, makeCookie(pendingCookie, seal(pending), acsPath(sp), 600, "None"))
 	if req.Binding == "redirect" {
 		w.Header().Set("referrer-policy", "no-referrer")
 		http.Redirect(w, r, req.URL, http.StatusFound)
@@ -725,7 +732,7 @@ func acs(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 512*1024))
 		body = string(raw)
 	}
-	pending := unseal(cookieValue(r, "saml_pending"))
+	pending := unseal(cookieValue(r, pendingCookie))
 	var ids []string
 	if list, ok := pending["ids"].([]any); ok {
 		for _, item := range list {
@@ -735,7 +742,7 @@ func acs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	login, err := sp.Acs(r.Method, r.URL.RequestURI(), body, ids)
-	clear := makeCookie("saml_pending", "", acsPath(sp), 0, "None")
+	clear := makeCookie(pendingCookie, "", acsPath(sp), 0, "None")
 	if err != nil {
 		http.SetCookie(w, clear)
 		writePage(w, "Sign-in failed", `<h1>Sign-in failed</h1><p class="problem">`+html.EscapeString(err.Error())+`</p><p><a href="/">Start again</a></p>`, http.StatusBadRequest)
@@ -754,12 +761,12 @@ func acs(w http.ResponseWriter, r *http.Request) {
 	}
 	fmt.Printf("signed in %s by %s (assertion %s)\n", login.NameID, login.Binding, login.AssertionID)
 	http.SetCookie(w, clear)
-	http.SetCookie(w, makeCookie("sid", sid, "/", int(time.Until(until).Seconds()), "Lax"))
+	http.SetCookie(w, makeCookie(sessionCookie, sid, "/", int(time.Until(until).Seconds()), "Lax"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func logout(w http.ResponseWriter, r *http.Request) {
-	if sid := cookieValue(r, "sid"); sid != "" {
+	if sid := cookieValue(r, sessionCookie); sid != "" {
 		sessionsMu.Lock()
 		delete(sessions, sid)
 		sessionsMu.Unlock()
@@ -767,12 +774,12 @@ func logout(w http.ResponseWriter, r *http.Request) {
 			current.Untrack(sid)
 		}
 	}
-	http.SetCookie(w, makeCookie("sid", "", "/", 0, "Lax"))
+	http.SetCookie(w, makeCookie(sessionCookie, "", "/", 0, "Lax"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func currentSession(r *http.Request) *held {
-	sid := cookieValue(r, "sid")
+	sid := cookieValue(r, sessionCookie)
 	if sid == "" {
 		return nil
 	}
@@ -879,7 +886,7 @@ func protect(w http.ResponseWriter, r *http.Request, resourceType, resourceID st
 			http.StatusForbidden)
 		return
 	}
-	title, body, status := decideAccess(sp, currentReceiver(), cookieValue(r, "sid"), current.login, action, resourceType, resourceID)
+	title, body, status := decideAccess(sp, currentReceiver(), cookieValue(r, sessionCookie), current.login, action, resourceType, resourceID)
 	writePage(w, title, body, status)
 }
 
