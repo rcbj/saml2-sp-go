@@ -85,7 +85,7 @@ func TestConcurrencyLiveStatusIsPerUser(t *testing.T) {
 			<-gate
 			for i := 0; i < 40; i++ {
 				req := httptest.NewRequest(http.MethodGet, "/live-status", nil)
-				req.AddCookie(&http.Cookie{Name: "sid", Value: "sid-" + names[g]})
+				req.AddCookie(&http.Cookie{Name: sessionCookie, Value: "sid-" + names[g]})
 				rec := httptest.NewRecorder()
 				route(rec, req)
 				var body map[string]any

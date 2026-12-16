@@ -85,3 +85,14 @@ else:
 		t.Fatalf("%v\n%s", err, out)
 	}
 }
+
+// TestConfigureScriptTransactionIdentifiers runs the install script's Iya-Transaction-ID unit
+// tests (scripts/test_admin_transactions.py) against a stubbed HTTP layer.
+func TestConfigureScriptTransactionIdentifiers(t *testing.T) {
+	cmd := exec.Command("python3", "-m", "unittest", "-v", "test_admin_transactions")
+	cmd.Dir = "scripts"
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
