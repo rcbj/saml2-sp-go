@@ -4,6 +4,8 @@
 package saml
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,77 +31,224 @@ type SessionRecord struct {
 	ExpiresAt  *time.Time
 }
 
+// DefaultSessionIdleTimeout and DefaultSessionAbsoluteLifetime are the
+// lifetimes Contains holds a session to (SetLifetimes; 0 turns one off).
+const (
+	DefaultSessionIdleTimeout      = 24 * time.Hour
+	DefaultSessionAbsoluteLifetime = 30 * 24 * time.Hour
+)
+
 // MemorySessionIndex remembers which local sessions belong to which person.
+//
+// Each record's identifiers (the local session id, the person, the address
+// and the IdP session) are sealed with AES-256-GCM under a random key made
+// with the index and held only in its memory, and the index is keyed by an
+// HMAC of the local id; the person, address and IdP-session lookups are
+// HMAC-keyed sets, so a lookup opens only the records it finds.
+//
+// Contains, the read an application asks "is this session live" with, holds
+// a session to the idle timeout and absolute lifetime as well as its
+// ExpiresAt. The lookups an event uses (ByPerson, ByEmail, ByIdPSession)
+// honour ExpiresAt only, so a session idle in this index is still found and
+// ended by a revocation.
 type MemorySessionIndex struct {
 	mu       sync.Mutex
-	sessions map[string]SessionRecord
-	order    []string
+	seal     *recordSealer
+	sessions map[string]*sealedRecord
+	byPerson map[string]map[string]struct{}
+	byEmail  map[string]map[string]struct{}
+	byIdP    map[string]map[string]struct{}
+	order    []orderSlot
+	seq      uint64
 	max      int
+	idle     time.Duration
+	absolute time.Duration
+}
+
+type orderSlot struct {
+	slot string
+	seq  uint64
+}
+
+// sealedRecord is one record: what is not an identifier in the clear, the
+// identifiers sealed, and the HMACs it is filed under.
+type sealedRecord struct {
+	box       []byte
+	person    string
+	email     string
+	idp       string
+	expiresAt *time.Time
+	createdAt time.Time
+	lastUsed  time.Time
+	seq       uint64
 }
 
 func NewMemorySessionIndex(maxEntries int) *MemorySessionIndex {
 	if maxEntries <= 0 {
 		maxEntries = 100000
 	}
-	return &MemorySessionIndex{sessions: map[string]SessionRecord{}, max: maxEntries}
+	seal, err := newRecordSealer("saml-session")
+	if err != nil {
+		// crypto/rand does not fail on any platform Go supports.
+		panic("saml: no random index key: " + err.Error())
+	}
+	return &MemorySessionIndex{
+		seal:     seal,
+		sessions: map[string]*sealedRecord{},
+		byPerson: map[string]map[string]struct{}{},
+		byEmail:  map[string]map[string]struct{}{},
+		byIdP:    map[string]map[string]struct{}{},
+		max:      maxEntries,
+		idle:     DefaultSessionIdleTimeout,
+		absolute: DefaultSessionAbsoluteLifetime,
+	}
 }
 
-func (s *MemorySessionIndex) dropLocked(localID string) {
-	delete(s.sessions, localID)
-	next := s.order[:0]
-	for _, id := range s.order {
-		if id != localID {
-			next = append(next, id)
+// SetLifetimes sets the idle timeout and absolute lifetime Contains holds a
+// session to; 0 turns one off.
+func (s *MemorySessionIndex) SetLifetimes(idle, absolute time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idle, s.absolute = idle, absolute
+}
+
+func (s *MemorySessionIndex) String() string { return "saml.MemorySessionIndex{[redacted]}" }
+
+func (s *MemorySessionIndex) GoString() string { return s.String() }
+
+func (s *MemorySessionIndex) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(s.String())) }
+
+func fileUnder(set map[string]map[string]struct{}, key, slot string) {
+	if key == "" {
+		return
+	}
+	slots := set[key]
+	if slots == nil {
+		slots = map[string]struct{}{}
+		set[key] = slots
+	}
+	slots[slot] = struct{}{}
+}
+
+func unfile(set map[string]map[string]struct{}, key, slot string) {
+	if key == "" {
+		return
+	}
+	if slots := set[key]; slots != nil {
+		delete(slots, slot)
+		if len(slots) == 0 {
+			delete(set, key)
 		}
 	}
-	s.order = next
+}
+
+func (s *MemorySessionIndex) dropLocked(slot string) {
+	record, ok := s.sessions[slot]
+	if !ok {
+		return
+	}
+	unfile(s.byPerson, record.person, slot)
+	unfile(s.byEmail, record.email, slot)
+	unfile(s.byIdP, record.idp, slot)
+	wipe(record.box)
+	delete(s.sessions, slot)
+}
+
+func (s *MemorySessionIndex) lookupKey(kind, value string) string {
+	if value == "" {
+		return ""
+	}
+	return s.seal.slot(kind + "\x00" + value)
 }
 
 func (s *MemorySessionIndex) Add(session SessionRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.sessions[session.LocalID]; !exists && len(s.sessions) >= s.max {
+	slot := s.seal.slot("local\x00" + session.LocalID)
+	if _, exists := s.sessions[slot]; !exists && len(s.sessions) >= s.max {
 		now := time.Now().UTC().UnixMilli()
-		var expired []string
-		for _, key := range s.order {
-			value := s.sessions[key]
-			if value.ExpiresAt != nil && value.ExpiresAt.UnixMilli() <= now {
-				expired = append(expired, key)
+		for key, value := range s.sessions {
+			if value.expiresAt != nil && value.expiresAt.UnixMilli() <= now {
+				s.dropLocked(key)
 			}
 		}
-		for _, key := range expired {
-			s.dropLocked(key)
-		}
 		for len(s.sessions) >= s.max && len(s.order) > 0 {
-			s.dropLocked(s.order[0])
+			oldest := s.order[0]
+			s.order = s.order[1:]
+			if held, ok := s.sessions[oldest.slot]; ok && held.seq == oldest.seq {
+				s.dropLocked(oldest.slot)
+			}
 		}
 	}
 	if session.Email != "" {
 		session.Email = strings.ToLower(session.Email)
 	}
-	if _, exists := s.sessions[session.LocalID]; !exists {
-		s.order = append(s.order, session.LocalID)
+	box, err := s.seal.seal(slot, session)
+	if err != nil {
+		// Sealing fails only if crypto/rand does; the record is not kept.
+		return
 	}
-	s.sessions[session.LocalID] = session
+	now := time.Now().UTC()
+	record := &sealedRecord{
+		box:       box,
+		person:    s.lookupKey("person", session.Person),
+		email:     s.lookupKey("email", session.Email),
+		idp:       s.lookupKey("idp", session.IdPSession),
+		expiresAt: session.ExpiresAt,
+		createdAt: now,
+		lastUsed:  now,
+	}
+	if old, exists := s.sessions[slot]; exists {
+		record.seq = old.seq
+		record.createdAt = old.createdAt
+		s.dropLocked(slot)
+	} else {
+		s.seq++
+		record.seq = s.seq
+		s.order = append(s.order, orderSlot{slot: slot, seq: record.seq})
+		if len(s.order) > 2*s.max {
+			kept := make([]orderSlot, 0, len(s.sessions)+1)
+			for _, item := range s.order {
+				if held, ok := s.sessions[item.slot]; ok && held.seq == item.seq {
+					kept = append(kept, item)
+				}
+			}
+			s.order = append(kept, orderSlot{slot: slot, seq: record.seq})
+		}
+	}
+	s.sessions[slot] = record
+	fileUnder(s.byPerson, record.person, slot)
+	fileUnder(s.byEmail, record.email, slot)
+	fileUnder(s.byIdP, record.idp, slot)
 }
 
 func (s *MemorySessionIndex) Remove(localID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dropLocked(localID)
+	s.dropLocked(s.seal.slot("local\x00" + localID))
 }
 
-// Contains reports a session that is present and not expired. It does not remove it.
+// Contains reports a session that is present, not past its ExpiresAt, and
+// within the idle timeout and absolute lifetime. It does not remove it, and
+// a session it answers true for counts as used.
 func (s *MemorySessionIndex) Contains(localID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	value, ok := s.sessions[localID]
+	value, ok := s.sessions[s.seal.slot("local\x00"+localID)]
 	if !ok {
 		return false
 	}
-	if value.ExpiresAt != nil && value.ExpiresAt.UnixMilli() <= time.Now().UTC().UnixMilli() {
+	now := time.Now().UTC()
+	if value.expiresAt != nil && value.expiresAt.UnixMilli() <= now.UnixMilli() {
 		return false
 	}
+	if s.absolute > 0 && now.Sub(value.createdAt) > s.absolute {
+		return false
+	}
+	if s.idle > 0 && now.Sub(value.lastUsed) > s.idle {
+		return false
+	}
+	value.lastUsed = now
 	return true
 }
 
@@ -107,53 +256,75 @@ func (s *MemorySessionIndex) Contains(localID string) bool {
 func (s *MemorySessionIndex) Take(localID string) *SessionRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	value, ok := s.sessions[localID]
+	slot := s.seal.slot("local\x00" + localID)
+	value, ok := s.sessions[slot]
 	if !ok {
 		return nil
 	}
-	s.dropLocked(localID)
-	return &value
+	record, err := s.seal.open(slot, value.box)
+	s.dropLocked(slot)
+	if err != nil {
+		return nil
+	}
+	record.ExpiresAt = value.expiresAt
+	return record
 }
 
-func (s *MemorySessionIndex) find(match func(SessionRecord) bool) []string {
+// findLocked opens the records filed under key, oldest first, dropping the
+// expired.
+func (s *MemorySessionIndex) findLocked(set map[string]map[string]struct{}, key string) []string {
+	if key == "" {
+		return nil
+	}
 	now := time.Now().UTC().UnixMilli()
-	var out []string
-	keep := s.order[:0]
-	for _, key := range s.order {
-		value, ok := s.sessions[key]
+	type found struct {
+		id  string
+		seq uint64
+	}
+	var hits []found
+	for slot := range set[key] {
+		value, ok := s.sessions[slot]
 		if !ok {
 			continue
 		}
-		if value.ExpiresAt != nil && value.ExpiresAt.UnixMilli() <= now {
-			delete(s.sessions, key)
+		if value.expiresAt != nil && value.expiresAt.UnixMilli() <= now {
+			s.dropLocked(slot)
 			continue
 		}
-		keep = append(keep, key)
-		if match(value) {
-			out = append(out, key)
+		record, err := s.seal.open(slot, value.box)
+		if err != nil {
+			s.dropLocked(slot)
+			continue
 		}
+		hits = append(hits, found{id: record.LocalID, seq: value.seq})
 	}
-	s.order = keep
+	sort.Slice(hits, func(i, j int) bool { return hits[i].seq < hits[j].seq })
+	out := make([]string, 0, len(hits))
+	for _, hit := range hits {
+		out = append(out, hit.id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
 }
 
 func (s *MemorySessionIndex) ByPerson(person string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.find(func(session SessionRecord) bool { return session.Person == person })
+	return s.findLocked(s.byPerson, s.lookupKey("person", person))
 }
 
 func (s *MemorySessionIndex) ByEmail(email string) []string {
-	wanted := strings.ToLower(email)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.find(func(session SessionRecord) bool { return session.Email == wanted })
+	return s.findLocked(s.byEmail, s.lookupKey("email", strings.ToLower(email)))
 }
 
 func (s *MemorySessionIndex) ByIdPSession(idpSession string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.find(func(session SessionRecord) bool { return session.IdPSession == idpSession })
+	return s.findLocked(s.byIdP, s.lookupKey("idp", idpSession))
 }
 
 // TrackedFrom builds the index record for a SAML login.

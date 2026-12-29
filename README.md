@@ -43,6 +43,10 @@ receiver.Stop()
 
 The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. `Stop` waits until a poll already running has finished. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`.
 
+### State the library keeps
+
+The session index and the replay cache need no configuration and are protected by default: index records are sealed with AES-256-GCM under a random in-memory key, the index, its lookups and the replay cache are keyed by HMACs, never by an identifier, and `Contains` (so `DecideSession`) holds a session to an idle timeout (24 hours) and absolute lifetime (30 days), `index.SetLifetimes(idle, absolute)` to change them. Keys print as `[redacted]`. `HardenProcess()` and `LockMemory()` are opt-in. Every default, and what does not apply and why: [docs/token-cache.md](docs/token-cache.md).
+
 ## Embedded PEP
 
 A `pep` object asks iya-sts whether a signed-in person may use a resource. The module is `github.com/rcbj/iya-pep-go` (package `pep`). **The PEP is optional, and compiled only with the `iyapep` build tag** (`go build -tags iyapep`), as Rust's library has an optional `pep` feature. Without the tag nothing links iya-pep-go, `Pep`, `Decide`, `DecideSession`, `SetPep` and `StatusMap` do not exist, and a configuration with a `pep` section is refused at load: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`. `go.mod` requires the module by its released version (`v0.1.0`), never by a commit. The test stage runs the suite without the tag and with it, the demo is built with it, and the PEP tests do not skip. `docs/remote-pep.md` is the guide.

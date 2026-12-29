@@ -1,0 +1,193 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+package saml
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"fmt"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The session index holds no identifier in the clear, in its slots, its
+// lookup keys or its sealed records, and every lookup still works.
+func TestSessionIndexIsSealedAndHashed(t *testing.T) {
+	index := NewMemorySessionIndex(0)
+	index.Add(SessionRecord{LocalID: "cookie-abc", Person: "urn:uuid:alice", Email: "Alice@Example.com", IdPSession: "idp-s1"})
+	index.Add(SessionRecord{LocalID: "cookie-def", Person: "urn:uuid:alice", Email: "alice@example.com", IdPSession: "idp-s2"})
+	index.Add(SessionRecord{LocalID: "cookie-ghi", Person: "urn:uuid:bob", IdPSession: "idp-s3"})
+	index.mu.Lock()
+	var everything []string
+	for slot, record := range index.sessions {
+		everything = append(everything, slot, record.person, record.email, record.idp, string(record.box))
+	}
+	for _, set := range []map[string]map[string]struct{}{index.byPerson, index.byEmail, index.byIdP} {
+		for key := range set {
+			everything = append(everything, key)
+		}
+	}
+	index.mu.Unlock()
+	joined := strings.Join(everything, "|")
+	for _, secret := range []string{"cookie-abc", "alice", "Alice", "idp-s1", "bob"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("%q is held in the clear", secret)
+		}
+	}
+	if got := index.ByPerson("urn:uuid:alice"); len(got) != 2 || got[0] != "cookie-abc" || got[1] != "cookie-def" {
+		t.Fatalf("by person %v", got)
+	}
+	if got := index.ByEmail("ALICE@example.com"); len(got) != 2 {
+		t.Fatalf("by email %v", got)
+	}
+	if got := index.ByIdPSession("idp-s3"); len(got) != 1 || got[0] != "cookie-ghi" {
+		t.Fatalf("by IdP session %v", got)
+	}
+	if !index.Contains("cookie-abc") || index.Contains("cookie-zzz") {
+		t.Fatal("Contains")
+	}
+	taken := index.Take("cookie-abc")
+	if taken == nil || taken.Person != "urn:uuid:alice" || taken.IdPSession != "idp-s1" {
+		t.Fatalf("take %+v", taken)
+	}
+	if got := index.ByPerson("urn:uuid:alice"); len(got) != 1 || got[0] != "cookie-def" {
+		t.Fatalf("after take %v", got)
+	}
+	// Adding the same local id again replaces its filing.
+	index.Add(SessionRecord{LocalID: "cookie-ghi", Person: "urn:uuid:carol"})
+	if len(index.ByPerson("urn:uuid:bob")) != 0 || len(index.ByPerson("urn:uuid:carol")) != 1 || len(index.ByIdPSession("idp-s3")) != 0 {
+		t.Fatal("a replaced record stayed filed under its old identifiers")
+	}
+}
+
+// Contains holds a session to the idle timeout and absolute lifetime; the
+// lookups a revocation uses still find it; 0 turns a lifetime off.
+func TestSessionIndexLifetimes(t *testing.T) {
+	index := NewMemorySessionIndex(0)
+	index.Add(SessionRecord{LocalID: "idle", Person: "p"})
+	index.Add(SessionRecord{LocalID: "old", Person: "p"})
+	index.Add(SessionRecord{LocalID: "fresh", Person: "p"})
+	index.mu.Lock()
+	now := time.Now().UTC()
+	index.sessions[index.seal.slot("local\x00idle")].lastUsed = now.Add(-25 * time.Hour)
+	index.sessions[index.seal.slot("local\x00old")].createdAt = now.Add(-31 * 24 * time.Hour)
+	index.mu.Unlock()
+	if index.Contains("idle") || index.Contains("old") || !index.Contains("fresh") {
+		t.Fatal("the default lifetimes were not applied")
+	}
+	if got := index.ByPerson("p"); len(got) != 3 {
+		t.Fatalf("a revocation would miss an idle session: %v", got)
+	}
+	index.SetLifetimes(0, 0)
+	if !index.Contains("idle") || !index.Contains("old") {
+		t.Fatal("0 did not turn the lifetimes off")
+	}
+	past := now.Add(-time.Second)
+	index.Add(SessionRecord{LocalID: "expired", Person: "p", ExpiresAt: &past})
+	if index.Contains("expired") || len(index.ByPerson("p")) != 3 {
+		t.Fatal("ExpiresAt was not honoured")
+	}
+}
+
+// The bound holds at the insert, oldest first.
+func TestSessionIndexBound(t *testing.T) {
+	index := NewMemorySessionIndex(3)
+	for i := 0; i < 10; i++ {
+		index.Add(SessionRecord{LocalID: fmt.Sprint("s", i), Person: "p"})
+		if i%4 == 0 {
+			index.Remove(fmt.Sprint("s", i))
+		}
+	}
+	got := index.ByPerson("p")
+	if len(got) != 3 || got[2] != "s9" {
+		t.Fatalf("%v", got)
+	}
+}
+
+// A sealed record moved to another slot, or altered, does not open.
+func TestRecordSealIsBoundToItsSlot(t *testing.T) {
+	seal, err := newRecordSealer("saml-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, _ := seal.seal("a", SessionRecord{LocalID: "x"})
+	if got, err := seal.open("a", box); err != nil || got.LocalID != "x" {
+		t.Fatal(err)
+	}
+	if _, err := seal.open("b", box); err == nil {
+		t.Fatal("opened in another slot")
+	}
+	again, _ := seal.seal("a", SessionRecord{LocalID: "x"})
+	if bytes.Equal(box[:12], again[:12]) {
+		t.Fatal("a nonce was reused")
+	}
+	box[len(box)-1] ^= 1
+	if _, err := seal.open("a", box); err == nil {
+		t.Fatal("an altered record opened")
+	}
+}
+
+// The replay cache is keyed by an HMAC of the assertion id.
+func TestReplayCacheIsHashed(t *testing.T) {
+	cache := NewMemoryReplayCache(0)
+	if seen, err := cache.CheckAndRecord("_assertion-1", time.Now().Add(time.Minute)); err != nil || seen {
+		t.Fatal(seen, err)
+	}
+	if seen, _ := cache.CheckAndRecord("_assertion-1", time.Now().Add(time.Minute)); !seen {
+		t.Fatal("a replay was not seen")
+	}
+	cache.mu.Lock()
+	for key := range cache.entries {
+		if strings.Contains(key, "assertion") {
+			t.Error("keyed by the assertion id")
+		}
+	}
+	cache.mu.Unlock()
+}
+
+// Nothing printed holds a key.
+func TestRedaction(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{EntityID: "https://sp", PrivateKey: key, PrivateKeyPEM: "-----BEGIN PRIVATE KEY-----\nSECRETPEMBODY\n", SsfClientKey: "SSFKEYBODY", Pep: map[string]any{"privateKey": "PEPKEYBODY"}}
+	sp := &ServiceProvider{Config: cfg}
+	secrets := []string{"SECRETPEMBODY", "SSFKEYBODY", "PEPKEYBODY", key.D.String()[:20]}
+	for _, value := range []any{cfg, sp, NewMemorySessionIndex(0), NewMemoryReplayCache(0)} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+			printed := fmt.Sprintf(verb, value)
+			for _, secret := range secrets {
+				if strings.Contains(printed, secret) {
+					t.Fatalf("%s of %T printed a secret", verb, value)
+				}
+			}
+		}
+	}
+	if !strings.Contains(fmt.Sprint(cfg), "https://sp") {
+		t.Fatal("redaction hid the entity id too")
+	}
+}
+
+// The hardening helper is opt-in: nothing calls it, and calling it works
+// where it is supported.
+func TestHardenProcessIsOptIn(t *testing.T) {
+	err := HardenProcess()
+	switch runtime.GOOS {
+	case "linux", "darwin", "freebsd", "netbsd", "openbsd":
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		if err == nil {
+			t.Fatal("an unsupported system reported hardening")
+		}
+	}
+	if err := LockMemory(nil); err != nil {
+		t.Fatal(err)
+	}
+}
