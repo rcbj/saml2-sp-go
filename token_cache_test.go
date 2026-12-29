@@ -199,3 +199,65 @@ func TestHardenProcessIsOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// At the bound an expired record goes before the oldest live one.
+func TestSessionIndexBoundTakesExpiredFirst(t *testing.T) {
+	index := NewMemorySessionIndex(3)
+	past := time.Now().UTC().Add(-time.Second)
+	later := time.Now().UTC().Add(time.Hour)
+	index.Add(SessionRecord{LocalID: "oldest", Person: "p", ExpiresAt: &later})
+	index.Add(SessionRecord{LocalID: "expired", Person: "p", ExpiresAt: &past})
+	index.Add(SessionRecord{LocalID: "live", Person: "p"})
+	index.Add(SessionRecord{LocalID: "new", Person: "p"})
+	if !index.Contains("oldest") || !index.Contains("live") || !index.Contains("new") {
+		t.Fatal("a live record went while an expired one was held")
+	}
+	if got := index.ByPerson("p"); len(got) != 3 {
+		t.Fatalf("%v", got)
+	}
+	index.Add(SessionRecord{LocalID: "newer", Person: "p"})
+	if index.Contains("oldest") || !index.Contains("newer") {
+		t.Fatal("with nothing expired the oldest did not go")
+	}
+}
+
+// A local id added again is a new sign-in: a fresh absolute lifetime, and
+// the newest place in the order.
+func TestSessionIndexReAddIsANewSignIn(t *testing.T) {
+	index := NewMemorySessionIndex(2)
+	index.Add(SessionRecord{LocalID: "a", Person: "p"})
+	index.Add(SessionRecord{LocalID: "b", Person: "p"})
+	index.mu.Lock()
+	index.sessions[index.seal.slot("local\x00a")].createdAt = time.Now().UTC().Add(-31 * 24 * time.Hour)
+	index.mu.Unlock()
+	if index.Contains("a") {
+		t.Fatal("a record past the absolute lifetime answered")
+	}
+	index.Add(SessionRecord{LocalID: "a", Person: "q"})
+	if !index.Contains("a") {
+		t.Fatal("adding the id again kept the old lifetime")
+	}
+	if got := index.ByPerson("p"); len(got) != 1 || got[0] != "b" {
+		t.Fatalf("the old record's lookups were kept: %v", got)
+	}
+	index.Add(SessionRecord{LocalID: "c", Person: "p"})
+	if index.Contains("b") || !index.Contains("a") || !index.Contains("c") {
+		t.Fatal("adding the id again did not make it the newest")
+	}
+}
+
+// A record prints with its identifiers redacted, whatever the verb.
+func TestSessionRecordRedaction(t *testing.T) {
+	expires := time.Now().UTC().Add(time.Hour)
+	record := SessionRecord{LocalID: "local-secret", Person: "person-secret", Email: "mail-secret@example.com", IdPSession: "idp-secret", ExpiresAt: &expires}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+		for _, value := range []any{record, &record, []SessionRecord{record}, struct{ R SessionRecord }{record}} {
+			printed := fmt.Sprintf(verb, value)
+			for _, secret := range []string{"local-secret", "person-secret", "mail-secret", "idp-secret"} {
+				if strings.Contains(printed, secret) {
+					t.Fatalf("%s printed %s: %s", verb, secret, printed)
+				}
+			}
+		}
+	}
+}

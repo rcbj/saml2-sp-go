@@ -14,7 +14,7 @@ A SAML service provider holds no access or refresh token: `Acs` returns the veri
 | Session index records sealed in memory | **On**: each record's local id, person, address and IdP session are sealed with AES-256-GCM (`crypto/aes`, `crypto/cipher`) under a random 32-byte key made with the index and held only in its memory; fresh nonce per record; additional data `iya-token-cache/v1`, the namespace and the slot, length-prefixed | — |
 | Hashed keys | **On**: the index is keyed by `HMAC-SHA-256` of the local id, and the person, address and IdP-session lookups are HMAC-keyed sets under a second random key; the replay cache is keyed by an HMAC of the assertion id | — |
 | Session lifetimes in `Contains` (and so `DecideSession`) | **On**: absolute lifetime 30 days, besides the record's `ExpiresAt` (`SessionNotOnOrAfter`); the idle timeout is **off** by default, so an untouched session answers as before | `index.SetLifetimes(idle, absolute)` (for example `SetLifetimes(24*time.Hour, 30*24*time.Hour)` turns on a 24-hour idle timeout); `0` turns one off |
-| Bounds | **On**: 100 000 index records (the oldest goes, found from plaintext, identifier-free insertion metadata in amortised O(1), nothing opened), 10 000 replay entries, applied at the insert | `NewMemorySessionIndex(n)`, `NewMemoryReplayCache(n)` |
+| Bounds | **On**: 100 000 index records (at the bound an expired record goes first, then the oldest live one, both found from plaintext, identifier-free metadata, nothing opened and no scan of the table), 10 000 replay entries, applied at the insert | `NewMemorySessionIndex(n)`, `NewMemoryReplayCache(n)` |
 | Ending sessions on Shared Signals events | **Off** until the application starts a receiver; then (unchanged) `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked` end the sessions they name | `ReceiverOptions.EndOn` |
 | Redaction in `fmt` output | **On** | — |
 | Wiping of sealed and plaintext buffers | **On**, best effort (see *Wiping*) | — |
@@ -23,6 +23,12 @@ A SAML service provider holds no access or refresh token: `Acs` returns the veri
 **Lifetimes and revocation.** The lookups an event uses (`ByPerson`, `ByEmail`, `ByIdPSession`) honour only a record's `ExpiresAt`, never the idle timeout or absolute lifetime, so a session the application still holds is found and ended by a revocation even after the index stopped answering `Contains` for it. The checks are at the read; there are no timers.
 
 A sealed record that does not open is dropped and is not found.
+
+Adding a local id that is already in the index is a new sign-in: the record takes a fresh absolute lifetime and the newest place in the order.
+
+## Upgrade effects
+
+* `Contains` (and so `DecideSession`) now answers false for a record older than the absolute lifetime of 30 days. This includes a record added with no `ExpiresAt`, which used to answer true for as long as it was held. Call `SetLifetimes(0, 0)` for the previous behaviour, or `SetLifetimes(0, d)` for another lifetime.
 
 ## What does not apply, and why
 
@@ -33,7 +39,7 @@ A sealed record that does not open is dropped and is not found.
 
 ## Redaction
 
-`Config` (the signing and decryption keys, the Shared Signals client key, the PEP section), `ServiceProvider`, `MemorySessionIndex` and `MemoryReplayCache` implement `fmt.Formatter`, `String` and `GoString`: `%v`, `%+v`, `%#v`, `%s` and `%q` print names only and `[redacted]` for every key. No log line or error message of the library carries a key.
+`Config` (the signing and decryption keys, the Shared Signals client key, the PEP section), `ServiceProvider`, `MemorySessionIndex`, `MemoryReplayCache` and `SessionRecord` (its identifiers redacted, its expiry shown) implement `fmt.Formatter`, `String` and `GoString`: `%v`, `%+v`, `%#v`, `%s` and `%q` print names only and `[redacted]` for every key. No log line or error message of the library carries a key.
 
 ## Wiping
 

@@ -3,7 +3,10 @@
 
 package saml
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Redaction: the configuration holds the signing and decryption keys, the
 // Shared Signals client key and the PEP section; fmt prints it, and the
@@ -39,3 +42,18 @@ func (c *MemoryReplayCache) String() string { return "saml.MemoryReplayCache{" +
 func (c *MemoryReplayCache) GoString() string { return c.String() }
 
 func (c *MemoryReplayCache) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(c.String())) }
+
+// String, GoString and Format print a SessionRecord with its identifiers
+// redacted; only the expiry is shown.
+func (r SessionRecord) String() string {
+	expires := "none"
+	if r.ExpiresAt != nil {
+		expires = r.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return "saml.SessionRecord{LocalID:" + redacted + " Person:" + redacted +
+		" Email:" + redacted + " IdPSession:" + redacted + " ExpiresAt:" + expires + "}"
+}
+
+func (r SessionRecord) GoString() string { return r.String() }
+
+func (r SessionRecord) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(r.String())) }

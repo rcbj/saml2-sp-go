@@ -4,6 +4,7 @@
 package saml
 
 import (
+	"container/heap"
 	"fmt"
 	"sort"
 	"strings"
@@ -63,6 +64,7 @@ type MemorySessionIndex struct {
 	byEmail  map[string]map[string]struct{}
 	byIdP    map[string]map[string]struct{}
 	order    []orderSlot
+	expiring expiryHeap
 	seq      uint64
 	max      int
 	idle     time.Duration
@@ -72,6 +74,34 @@ type MemorySessionIndex struct {
 type orderSlot struct {
 	slot string
 	seq  uint64
+}
+
+// expiryEntry is one record's ExpiresAt in the expiry heap, kept beside the
+// insertion order so that at the bound an expired record goes before the
+// oldest live one. Like orderSlot it holds no identifier, and an entry
+// whose seq no longer matches the record's is stale and skipped.
+type expiryEntry struct {
+	at   int64
+	slot string
+	seq  uint64
+}
+
+// expiryHeap is a min-heap on at (container/heap).
+type expiryHeap []expiryEntry
+
+func (h expiryHeap) Len() int { return len(h) }
+
+func (h expiryHeap) Less(i, j int) bool { return h[i].at < h[j].at }
+
+func (h expiryHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *expiryHeap) Push(x any) { *h = append(*h, x.(expiryEntry)) }
+
+func (h *expiryHeap) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
 }
 
 // sealedRecord is one record: what is not an identifier in the clear, the
@@ -170,10 +200,18 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 	defer s.mu.Unlock()
 	slot := s.seal.slot("local\x00" + session.LocalID)
 	if _, exists := s.sessions[slot]; !exists && len(s.sessions) >= s.max {
-		// At the bound the oldest record goes, found from the plaintext,
-		// identifier-free order (a slot and a sequence number): amortised
-		// O(1), nothing opened, no scan of the table under the lock. An
-		// expired record leaves when a lookup meets it.
+		// At the bound an expired record goes first (the expiry heap, in
+		// O(log n) each), then the oldest live one (the insertion order,
+		// amortised O(1)). Both hold only a slot, a sequence number and,
+		// for the heap, the expiry: nothing is opened and the table is not
+		// scanned under the lock.
+		now := time.Now().UTC().UnixMilli()
+		for len(s.sessions) >= s.max && len(s.expiring) > 0 && s.expiring[0].at <= now {
+			due := heap.Pop(&s.expiring).(expiryEntry)
+			if held, ok := s.sessions[due.slot]; ok && held.seq == due.seq {
+				s.dropLocked(due.slot)
+			}
+		}
 		for len(s.sessions) >= s.max && len(s.order) > 0 {
 			oldest := s.order[0]
 			s.order = s.order[1:]
@@ -200,22 +238,33 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 		createdAt: now,
 		lastUsed:  now,
 	}
-	if old, exists := s.sessions[slot]; exists {
-		record.seq = old.seq
-		record.createdAt = old.createdAt
-		s.dropLocked(slot)
-	} else {
-		s.seq++
-		record.seq = s.seq
-		s.order = append(s.order, orderSlot{slot: slot, seq: record.seq})
-		if len(s.order) > 2*s.max {
-			kept := make([]orderSlot, 0, len(s.sessions)+1)
-			for _, item := range s.order {
-				if held, ok := s.sessions[item.slot]; ok && held.seq == item.seq {
+	// A local id added again is a new sign-in: it takes a fresh lifetime
+	// and the newest place in the order, and what was filed for the old
+	// record is dropped (its order and heap entries go stale).
+	s.dropLocked(slot)
+	s.seq++
+	record.seq = s.seq
+	s.order = append(s.order, orderSlot{slot: slot, seq: record.seq})
+	if len(s.order) > 2*s.max {
+		kept := make([]orderSlot, 0, len(s.sessions)+1)
+		for _, item := range s.order {
+			if held, ok := s.sessions[item.slot]; ok && held.seq == item.seq {
+				kept = append(kept, item)
+			}
+		}
+		s.order = append(kept, orderSlot{slot: slot, seq: record.seq})
+	}
+	if record.expiresAt != nil {
+		heap.Push(&s.expiring, expiryEntry{at: record.expiresAt.UnixMilli(), slot: slot, seq: record.seq})
+		if len(s.expiring) > 2*s.max {
+			kept := make(expiryHeap, 0, len(s.sessions)+1)
+			for _, item := range s.expiring {
+				if held, ok := s.sessions[item.slot]; (ok && held.seq == item.seq) || item.seq == record.seq {
 					kept = append(kept, item)
 				}
 			}
-			s.order = append(kept, orderSlot{slot: slot, seq: record.seq})
+			s.expiring = kept
+			heap.Init(&s.expiring)
 		}
 	}
 	s.sessions[slot] = record
