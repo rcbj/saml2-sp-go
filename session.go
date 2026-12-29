@@ -170,12 +170,10 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 	defer s.mu.Unlock()
 	slot := s.seal.slot("local\x00" + session.LocalID)
 	if _, exists := s.sessions[slot]; !exists && len(s.sessions) >= s.max {
-		now := time.Now().UTC().UnixMilli()
-		for key, value := range s.sessions {
-			if value.expiresAt != nil && value.expiresAt.UnixMilli() <= now {
-				s.dropLocked(key)
-			}
-		}
+		// At the bound the oldest record goes, found from the plaintext,
+		// identifier-free order (a slot and a sequence number): amortised
+		// O(1), nothing opened, no scan of the table under the lock. An
+		// expired record leaves when a lookup meets it.
 		for len(s.sessions) >= s.max && len(s.order) > 0 {
 			oldest := s.order[0]
 			s.order = s.order[1:]
