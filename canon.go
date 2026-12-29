@@ -91,6 +91,12 @@ func orNone(v string) string {
 	return v
 }
 
+// mustDsigChild is parent's ds:local child, or nil.
+func mustDsigChild(parent *etree.Element, local string) *etree.Element {
+	found, _ := child(parent, nsDsig, local)
+	return found
+}
+
 func inclusivePrefixes(transform *etree.Element) string {
 	if transform == nil {
 		return ""
@@ -233,7 +239,10 @@ func verifySigned(el *etree.Element, certs []*x509.Certificate, what string) (st
 	if len(certs) == 0 {
 		return "", errCode("signature", "no signing certificate is known for the identity provider, so "+what+" cannot be verified")
 	}
-	if xmlProviderOf(sigAlg) == joseStandard {
+	// goxmldsig takes no InclusiveNamespaces PrefixList on SignedInfo's
+	// CanonicalizationMethod, so a signature that lists one is verified by
+	// this library's own code (xmlprovider.go).
+	if xmlProviderOf(sigAlg) == joseStandard && inclusivePrefixes(mustDsigChild(signedInfo, "CanonicalizationMethod")) == "" {
 		// goxmldsig (xmlprovider.go) verifies the RSA methods; what it
 		// verified is what is returned.
 		listsC14N := false

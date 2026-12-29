@@ -118,8 +118,10 @@ func xmlVerifyStandard(el, sigEl *etree.Element, cert *x509.Certificate, idAttr 
 			continue
 		}
 		for _, ref := range xencDescendants(other, nsDsig, "Reference") {
+			// goxmldsig's own rule for the Reference it takes: an empty
+			// URI, or one whose text after the first character is the ID.
 			uri := ref.SelectAttrValue("URI", "")
-			if uri == "" || uri == "#"+elementID {
+			if uri == "" || uri == "#"+elementID || uri[1:] == elementID {
 				return nil, errors.New("another signature refers to the element")
 			}
 		}
@@ -191,7 +193,24 @@ func xmlUnwrapOAEP(key *xmlDecryptKey, digestURI, mgfURI string, label, wrapped 
 		method.CreateElement("OAEPparams").SetText(base64.StdEncoding.EncodeToString(label))
 	}
 	encryptedKey.CreateElement("CipherData").CreateElement("CipherValue").SetText(base64.StdEncoding.EncodeToString(wrapped))
-	return xmlenc.Decrypt(key.rsa, encryptedKey)
+	// RSA.Decrypt reads the method's parameters from the element and is
+	// called directly, never through xmlenc's process-wide decrypter
+	// registry, which another package can change.
+	return xmlenc.OAEP_SHA256().Decrypt(key.rsa, encryptedKey)
+}
+
+// xmlContentCiphers are crewjam/saml/xmlenc's content ciphers this library
+// uses, by URI. They are called directly, never through xmlenc's
+// process-wide registry: another package's UnregisterDecrypter cannot take
+// one away, and a decrypter another package registers under one of these
+// URIs never receives a content key.
+var xmlContentCiphers = map[string]xmlenc.Decrypter{
+	xencAES128GCM: xmlenc.AES128GCM,
+	xencAES192GCM: xmlenc.AES192GCM,
+	xencAES256GCM: xmlenc.AES256GCM,
+	xencAES128CBC: xmlenc.AES128CBC,
+	xencAES192CBC: xmlenc.AES192CBC,
+	xencAES256CBC: xmlenc.AES256CBC,
 }
 
 // xmlOpenContent decrypts the content with crewjam/saml/xmlenc: AES-GCM
@@ -200,8 +219,12 @@ func xmlUnwrapOAEP(key *xmlDecryptKey, digestURI, mgfURI string, label, wrapped 
 // xmlenc is given a fresh EncryptedData without KeyInfo, so it uses the
 // content key the wrapper recovered and nothing else.
 func xmlOpenContent(cipherURI string, contentKey, blob []byte) ([]byte, error) {
+	cipher, ok := xmlContentCiphers[cipherURI]
+	if !ok {
+		return nil, errors.New("the content cipher is not a standard row")
+	}
 	data := etree.NewElement("EncryptedData")
 	data.CreateElement("EncryptionMethod").CreateAttr("Algorithm", cipherURI)
 	data.CreateElement("CipherData").CreateElement("CipherValue").SetText(base64.StdEncoding.EncodeToString(blob))
-	return xmlenc.Decrypt(contentKey, data)
+	return cipher.Decrypt(contentKey, data)
 }
