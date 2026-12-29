@@ -81,8 +81,9 @@ func b64urlDecode(value, what string) ([]byte, error) {
 
 // keyForJWK reads a transmitter's public JWK for the provider of its
 // algorithm (jwsProviders): jwx imports the standard keys (RSA, EC on
-// P-256/384/521 and secp256k1, OKP Ed25519, AKP ML-DSA); an OKP Ed448 key and
-// an AKP SLH-DSA or composite key are read here, for the iya verifier.
+// P-256/384/521, OKP Ed25519, AKP ML-DSA); an EC secp256k1 key, an OKP Ed448
+// key and an AKP SLH-DSA or composite key are read here, for the iya
+// verifier.
 func keyForJWK(jwk map[string]any) (any, error) {
 	kty := stringOf(jwk["kty"])
 	kid := stringOf(jwk["kid"])
@@ -96,6 +97,12 @@ func keyForJWK(jwk map[string]any) (any, error) {
 			return nil, err
 		}
 		key, err := ed448FromX(raw)
+		if err != nil {
+			return nil, cannot(err.Error())
+		}
+		return key, nil
+	case kty == "EC" && stringOf(jwk["crv"]) == "secp256k1":
+		key, err := joseSecp256k1Key(jwk)
 		if err != nil {
 			return nil, cannot(err.Error())
 		}
