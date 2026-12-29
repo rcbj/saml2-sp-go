@@ -233,6 +233,25 @@ func verifySigned(el *etree.Element, certs []*x509.Certificate, what string) (st
 	if len(certs) == 0 {
 		return "", errCode("signature", "no signing certificate is known for the identity provider, so "+what+" cannot be verified")
 	}
+	if xmlProviderOf(sigAlg) == joseStandard {
+		// goxmldsig (xmlprovider.go) verifies the RSA methods; what it
+		// verified is what is returned.
+		listsC14N := false
+		for _, transform := range transformEls {
+			listsC14N = listsC14N || attrOr(transform, "Algorithm") != enveloped
+		}
+		for _, cert := range certs {
+			if !xmlSignatureKeyFits(sigAlg, cert) {
+				continue
+			}
+			verified, err := xmlVerifyStandard(el, sigEl, cert, "ID", listsC14N)
+			if err == nil {
+				return canonicalWithoutSignatures(verified)
+			}
+		}
+		return "", errCode("signature", what+"'s signature does not verify against the identity provider's certificate: the signature does not verify")
+	}
+	// The iya methods (ECDSA, ML-DSA, SLH-DSA): this library's own check.
 	reference, err := applyTransforms(el, sigEl, transformEls)
 	if err != nil {
 		if se, ok := err.(*SamlError); ok {
@@ -348,6 +367,16 @@ func signEnvelopedWith(xml, elementID string, signer *xmlSigner) (string, error)
 	if target == nil {
 		return "", errCode("signature", "no element has ID "+elementID)
 	}
+	if xmlProviderOf(signer.method) == joseStandard && signer.key.kind == keyKindRSA {
+		signature, err := xmlSignStandard(target, signer)
+		if err != nil {
+			return "", errCause("signature", "the message could not be signed", err)
+		}
+		insertAfterIssuer(target, signature)
+		return serialize(root), nil
+	}
+	// The iya methods (ECDSA raw r || s, ML-DSA, SLH-DSA): this library's own
+	// signature, its SignatureValue from the JOSE provider (signkeys.go).
 	reference, err := canonicalize(target, excC14N, "")
 	if err != nil {
 		return "", err
