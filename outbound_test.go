@@ -491,9 +491,11 @@ func TestMetadataPublishesTheEncryptionKeyByType(t *testing.T) {
 		}
 		return xml[i : i+strings.Index(xml[i:], "</md:KeyDescriptor>")]
 	}
+	// The method URIs are matched with a character base64 never holds, so a
+	// random certificate's text cannot match them.
 	rsaSP := mustSP(t, nil, "")
 	block := encBlock(MetadataDocument(rsaSP.Config))
-	if !strings.Contains(block, pemBody(rsaSP.Config.CertificatePEM)) || !strings.Contains(block, xencRSAOAEP11) || strings.Contains(block, "cbc") || strings.Contains(block, "ml-kem") {
+	if !strings.Contains(block, pemBody(rsaSP.Config.CertificatePEM)) || !strings.Contains(block, xencRSAOAEP11) || strings.Contains(block, "-cbc\"") || strings.Contains(block, "#ml-kem-") {
 		t.Fatalf("RSA SP: %s", block)
 	}
 	cbcBlock := encBlock(MetadataDocument(mustSP(t, map[string]any{"allowCbcDecryption": true}, "").Config))
@@ -502,7 +504,7 @@ func TestMetadataPublishesTheEncryptionKeyByType(t *testing.T) {
 	}
 	kem := mustSP(t, map[string]any{"encryptionKey": xmlKeyFile(t, "ml-kem-768.key"), "encryptionCertificate": xmlKeyFile(t, "ml-kem-768.crt")}, "")
 	block = encBlock(MetadataDocument(kem.Config))
-	if !strings.Contains(block, pemBody(kem.Config.EncryptionCertificatePEM)) || !strings.Contains(block, xencMLKEM768) || strings.Contains(block, "rsa-oaep") {
+	if !strings.Contains(block, pemBody(kem.Config.EncryptionCertificatePEM)) || !strings.Contains(block, xencMLKEM768) || strings.Contains(block, "#rsa-oaep") {
 		t.Fatalf("ML-KEM SP: %s", block)
 	}
 	pq := mustSP(t, map[string]any{"privateKey": xmlKeyFile(t, "ml-dsa-44.key"), "certificate": xmlKeyFile(t, "ml-dsa-44.crt")}, "")

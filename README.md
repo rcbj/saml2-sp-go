@@ -70,7 +70,7 @@ docker build --target test .
 
 The suite runs in a container.
 
-Signatures and decryption are real (`crypto/rsa`, exclusive XML canonicalization). The stub identity provider is in the test files. No live iya-sts. Keys are generated in the test.
+Signatures and decryption are real: JWS through `github.com/lestrrat-go/jwx/v4`, XML Signature through `github.com/russellhaering/goxmldsig`, XML Encryption through `github.com/crewjam/saml/xmlenc`, and the post-quantum and other algorithms those libraries do not support yet through this library's own code ([Signature algorithms](docs/algorithms.md#signature-algorithms) names the provider of each). The stub identity provider is in the test files. No live iya-sts. Keys are generated in the test.
 
 `concurrency_test.go` and `cmd/demo/concurrency_test.go` (`TestConcurrency…`) start goroutines together and repeat: sixteen users signing in at once, a Response consumed once, `RefreshMetadata` while requests are served, the replay cache and the session index under concurrent use, track and untrack of one person, a session-revoked for one user ending only theirs, poll against stop, and the demo's `/live-status` for eight users at once. The image runs the whole suite under `go test -race`, with and without `-tags iyapep`.
 
