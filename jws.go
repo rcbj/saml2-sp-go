@@ -116,6 +116,14 @@ func keyForJWK(jwk map[string]any) (any, error) {
 	case kty != "RSA" && kty != "EC" && kty != "OKP":
 		return nil, cannot("unsupported kty " + kty)
 	}
+	// The key members are base64url, decoded strictly, before jwx sees them.
+	for _, member := range []string{"n", "e", "x", "y"} {
+		if text, ok := jwk[member].(string); ok {
+			if _, err := b64urlDecode(text, "key"); err != nil {
+				return nil, err
+			}
+		}
+	}
 	key, err := joseStandardKey(jwk, 0)
 	if err != nil {
 		return nil, cannot(err.Error())
