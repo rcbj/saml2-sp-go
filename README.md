@@ -45,7 +45,7 @@ The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:893
 
 ### State the library keeps
 
-The session index and the replay cache need no configuration and are protected by default: index records are sealed with AES-256-GCM under a random in-memory key, the index, its lookups and the replay cache are keyed by HMACs, never by an identifier, and `Contains` (so `DecideSession`) holds a session to an idle timeout (24 hours) and absolute lifetime (30 days), `index.SetLifetimes(idle, absolute)` to change them. Keys print as `[redacted]`. `HardenProcess()` and `LockMemory()` are opt-in. Every default, and what does not apply and why: [docs/token-cache.md](docs/token-cache.md).
+The session index and the replay cache need no configuration and are protected by default: index records are sealed with AES-256-GCM under a random in-memory key, the index, its lookups and the replay cache are keyed by HMACs, never by an identifier, and `Contains` (so `DecideSession`) holds a session to an absolute lifetime of 30 days (the idle timeout is off by default), `index.SetLifetimes(idle, absolute)` to change them or turn an idle timeout on. Keys print as `[redacted]`. `HardenProcess()` and `LockMemory()` are opt-in. Every default, and what does not apply and why: [docs/token-cache.md](docs/token-cache.md).
 
 ## Embedded PEP
 

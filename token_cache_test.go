@@ -64,8 +64,9 @@ func TestSessionIndexIsSealedAndHashed(t *testing.T) {
 	}
 }
 
-// Contains holds a session to the idle timeout and absolute lifetime; the
-// lookups a revocation uses still find it; 0 turns a lifetime off.
+// Contains holds a session to the absolute lifetime by default, and to the
+// idle timeout only once SetLifetimes turns it on; the lookups a revocation
+// uses still find both; 0 turns a lifetime off.
 func TestSessionIndexLifetimes(t *testing.T) {
 	index := NewMemorySessionIndex(0)
 	index.Add(SessionRecord{LocalID: "idle", Person: "p"})
@@ -76,11 +77,18 @@ func TestSessionIndexLifetimes(t *testing.T) {
 	index.sessions[index.seal.slot("local\x00idle")].lastUsed = now.Add(-25 * time.Hour)
 	index.sessions[index.seal.slot("local\x00old")].createdAt = now.Add(-31 * 24 * time.Hour)
 	index.mu.Unlock()
-	if index.Contains("idle") || index.Contains("old") || !index.Contains("fresh") {
-		t.Fatal("the default lifetimes were not applied")
+	if !index.Contains("idle") || index.Contains("old") || !index.Contains("fresh") {
+		t.Fatal("the default is the absolute lifetime only")
+	}
+	index.mu.Lock()
+	index.sessions[index.seal.slot("local\x00idle")].lastUsed = now.Add(-25 * time.Hour)
+	index.mu.Unlock()
+	index.SetLifetimes(24*time.Hour, DefaultSessionAbsoluteLifetime)
+	if index.Contains("idle") || !index.Contains("fresh") {
+		t.Fatal("an idle timeout turned on was not applied")
 	}
 	if got := index.ByPerson("p"); len(got) != 3 {
-		t.Fatalf("a revocation would miss an idle session: %v", got)
+		t.Fatalf("a revocation would miss an idle or old session: %v", got)
 	}
 	index.SetLifetimes(0, 0)
 	if !index.Contains("idle") || !index.Contains("old") {

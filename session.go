@@ -33,9 +33,12 @@ type SessionRecord struct {
 
 // DefaultSessionIdleTimeout and DefaultSessionAbsoluteLifetime are the
 // lifetimes Contains holds a session to (SetLifetimes; 0 turns one off).
+// The idle timeout is off by default, so a session the application has not
+// asked about for a while answers as it always did; SetLifetimes turns it
+// on.
 const (
-	DefaultSessionIdleTimeout      = 24 * time.Hour
-	DefaultSessionAbsoluteLifetime = 30 * 24 * time.Hour
+	DefaultSessionIdleTimeout      time.Duration = 0
+	DefaultSessionAbsoluteLifetime               = 30 * 24 * time.Hour
 )
 
 // MemorySessionIndex remembers which local sessions belong to which person.
@@ -47,7 +50,8 @@ const (
 // HMAC-keyed sets, so a lookup opens only the records it finds.
 //
 // Contains, the read an application asks "is this session live" with, holds
-// a session to the idle timeout and absolute lifetime as well as its
+// a session to the absolute lifetime (and the idle timeout, when
+// SetLifetimes turns it on) as well as its
 // ExpiresAt. The lookups an event uses (ByPerson, ByEmail, ByIdPSession)
 // honour ExpiresAt only, so a session idle in this index is still found and
 // ended by a revocation.
