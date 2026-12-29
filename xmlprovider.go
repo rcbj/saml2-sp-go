@@ -168,7 +168,10 @@ func xmlSignStandard(target *etree.Element, signer *xmlSigner) (*etree.Element, 
 	if err := ctx.SetSignatureMethod(signer.method); err != nil {
 		return nil, err
 	}
-	return ctx.ConstructSignature(target, true)
+	// goxmldsig canonicalizes the element it is given in place, so it is
+	// given a copy (with the namespaces in scope), and the message is left
+	// as it was.
+	return ctx.ConstructSignature(cloneForC14N(target), true)
 }
 
 // xmlUnwrapOAEP transports a content key with RSA-OAEP through
