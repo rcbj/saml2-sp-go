@@ -691,7 +691,11 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	if eventType == Event["verification"] || eventType == Event["stream_updated"] {
 		return nil
 	}
-	if subject["idp_session"] != "" {
+	// Only CAEP session-revoked is about one provider session. Every other
+	// event is about the person, and ends all of their sessions even when
+	// the subject also names one; the session is used for those only when
+	// the subject names nothing else.
+	if subject["idp_session"] != "" && (eventType == Event["session_revoked"] || (subject["person"] == "" && subject["email"] == "")) {
 		found := r.index.ByIdPSession(subject["idp_session"])
 		if len(found) > 0 || eventType == Event["session_revoked"] {
 			return found

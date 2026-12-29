@@ -261,3 +261,25 @@ func TestSessionRecordRedaction(t *testing.T) {
 		}
 	}
 }
+
+// At the bound a record past its idle timeout goes before the oldest one
+// still in use, and a record used since it was filed is not taken for idle.
+func TestSessionIndexBoundTakesIdleFirst(t *testing.T) {
+	index := NewMemorySessionIndex(3)
+	index.SetLifetimes(400*time.Millisecond, 0)
+	index.Add(SessionRecord{LocalID: "oldest", Person: "p"})
+	index.Add(SessionRecord{LocalID: "idle", Person: "p"})
+	index.Add(SessionRecord{LocalID: "live", Person: "p"})
+	time.Sleep(250 * time.Millisecond)
+	if !index.Contains("oldest") || !index.Contains("live") {
+		t.Fatal("a record in use did not answer")
+	}
+	time.Sleep(250 * time.Millisecond)
+	index.Add(SessionRecord{LocalID: "new", Person: "p"})
+	if !index.Contains("oldest") || !index.Contains("live") || !index.Contains("new") {
+		t.Fatal("a record in use went while an idle one was held")
+	}
+	if got := index.ByPerson("p"); len(got) != 3 {
+		t.Fatalf("%d records held over a bound of 3", len(got))
+	}
+}

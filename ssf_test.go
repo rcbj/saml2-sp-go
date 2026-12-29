@@ -575,3 +575,50 @@ func TestStopWaitsForAnInFlightPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Only session-revoked is narrowed to the provider session a complex
+// subject names; an account-wide event with the same subject ends every
+// session of the person.
+func TestSharedSignalsAccountEventsEndEverySession(t *testing.T) {
+	cases := []struct {
+		event string
+		want  string
+	}{
+		{Event["session_revoked"], "L-a1"},
+		{Event["account_disabled"], "L-a1,L-a2"},
+		{Event["credential_compromise"], "L-a1,L-a2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.event[strings.LastIndex(tc.event, "/")+1:], func(t *testing.T) {
+			stub := startTransmitter(t)
+			defer stub.close()
+			var ended []string
+			receiver, err := NewSignalsReceiver(ReceiverOptions{
+				Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+				OnEndSessions: func(ids []string, _ *SignalEvent) error {
+					ended = append(ended, ids...)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
+			receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
+			receiver.Track("L-b1", loginOf("bob", "IDP-B1"), nil)
+			subject := map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}, "session": map[string]any{"format": "opaque", "id": "IDP-A1"}}
+			putSet(stub, tc.event, subject, map[string]any{"credential_type": "password"}, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			sort.Strings(ended)
+			if strings.Join(ended, ",") != tc.want {
+				t.Fatalf("ended %v, want %s", ended, tc.want)
+			}
+		})
+	}
+}

@@ -29,6 +29,9 @@ Adding a local id that is already in the index is a new sign-in: the record take
 ## Upgrade effects
 
 * `Contains` (and so `DecideSession`) now answers false for a record older than the absolute lifetime of 30 days. This includes a record added with no `ExpiresAt`, which used to answer true for as long as it was held. Call `SetLifetimes(0, 0)` for the previous behaviour, or `SetLifetimes(0, d)` for another lifetime.
+* `Track` (`Add`) for a local id already held is a new sign-in: it starts a fresh absolute lifetime. An application that calls `Track` on every request therefore extends the absolute lifetime on every request; call it once, at the sign-in, for the lifetime to run from there.
+* Only CAEP `session-revoked` is narrowed to the provider session a subject names. Every other event (`account-disabled`, `credential-compromise`, `sessions-revoked`, …) ends all of the person's sessions, even when the subject is a `complex` one that also names a session.
+* At the bound, a record past its `ExpiresAt`, absolute lifetime or idle timeout goes before the oldest one still in force.
 
 ## What does not apply, and why
 

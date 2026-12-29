@@ -144,6 +144,15 @@ func (s *MemorySessionIndex) SetLifetimes(idle, absolute time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.idle, s.absolute = idle, absolute
+	// The heap orders records by when they fall due under these
+	// lifetimes: rebuild it under the new ones.
+	s.expiring = s.expiring[:0]
+	for slot, record := range s.sessions {
+		if at, ok := s.dueLocked(record); ok {
+			s.expiring = append(s.expiring, expiryEntry{at: at, slot: slot, seq: record.seq})
+		}
+	}
+	heap.Init(&s.expiring)
 }
 
 func (s *MemorySessionIndex) String() string { return "saml.MemorySessionIndex{[redacted]}" }
@@ -208,9 +217,18 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 		now := time.Now().UTC().UnixMilli()
 		for len(s.sessions) >= s.max && len(s.expiring) > 0 && s.expiring[0].at <= now {
 			due := heap.Pop(&s.expiring).(expiryEntry)
-			if held, ok := s.sessions[due.slot]; ok && held.seq == due.seq {
-				s.dropLocked(due.slot)
+			held, ok := s.sessions[due.slot]
+			if !ok || held.seq != due.seq {
+				continue
 			}
+			// A use since the entry was pushed moves the idle deadline
+			// on: such a record is filed again at its new time, not
+			// dropped.
+			if at, ok := s.dueLocked(held); ok && at > now {
+				heap.Push(&s.expiring, expiryEntry{at: at, slot: due.slot, seq: held.seq})
+				continue
+			}
+			s.dropLocked(due.slot)
 		}
 		for len(s.sessions) >= s.max && len(s.order) > 0 {
 			oldest := s.order[0]
@@ -254,8 +272,8 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 		}
 		s.order = append(kept, orderSlot{slot: slot, seq: record.seq})
 	}
-	if record.expiresAt != nil {
-		heap.Push(&s.expiring, expiryEntry{at: record.expiresAt.UnixMilli(), slot: slot, seq: record.seq})
+	if at, ok := s.dueLocked(record); ok {
+		heap.Push(&s.expiring, expiryEntry{at: at, slot: slot, seq: record.seq})
 		if len(s.expiring) > 2*s.max {
 			kept := make(expiryHeap, 0, len(s.sessions)+1)
 			for _, item := range s.expiring {
@@ -271,6 +289,29 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 	fileUnder(s.byPerson, record.person, slot)
 	fileUnder(s.byEmail, record.email, slot)
 	fileUnder(s.byIdP, record.idp, slot)
+}
+
+// dueLocked is when a record stops being Contained: the earliest of its
+// ExpiresAt, the end of its absolute lifetime and the end of its idle
+// timeout from its last use, in Unix milliseconds.
+func (s *MemorySessionIndex) dueLocked(record *sealedRecord) (int64, bool) {
+	var at int64
+	found := false
+	take := func(t time.Time) {
+		if ms := t.UnixMilli(); !found || ms < at {
+			at, found = ms, true
+		}
+	}
+	if record.expiresAt != nil {
+		take(*record.expiresAt)
+	}
+	if s.absolute > 0 {
+		take(record.createdAt.Add(s.absolute))
+	}
+	if s.idle > 0 {
+		take(record.lastUsed.Add(s.idle))
+	}
+	return at, found
 }
 
 func (s *MemorySessionIndex) Remove(localID string) {
