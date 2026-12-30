@@ -954,7 +954,8 @@ func (r *SignalsReceiver) forget(localID string) {
 
 // forgetCreatedBy is forget for a session created at or before cutoff
 // only (the zero time: any). It says whether a session held was removed:
-// false when none was held, or the one held was created after cutoff.
+// false when none was held, the one held was created after cutoff, or its
+// slot did not open (it is removed, and is not reported as ended).
 func (r *SignalsReceiver) forgetCreatedBy(localID string, cutoff time.Time) bool {
 	r.trackMu.Lock()
 	defer r.trackMu.Unlock()
@@ -962,7 +963,12 @@ func (r *SignalsReceiver) forgetCreatedBy(localID string, cutoff time.Time) bool
 	if !held || later {
 		return false
 	}
-	if record == nil || !r.addSubjects {
+	if record == nil {
+		// Held, but its slot did not open: removed, not one this event
+		// is reported to have ended.
+		return false
+	}
+	if !r.addSubjects {
 		return true
 	}
 	for _, item := range subjectIdentifiers(*record) {

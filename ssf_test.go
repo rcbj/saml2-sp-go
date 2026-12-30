@@ -856,13 +856,16 @@ func TestTakeCreatedByIsOneStep(t *testing.T) {
 		set("x", cutoff.Add(-time.Minute))
 		var wg sync.WaitGroup
 		var takenLate atomic.Bool
+		start := make(chan struct{})
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
+			<-start
 			set("x", cutoff.Add(time.Minute))
 		}()
 		go func() {
 			defer wg.Done()
+			<-start
 			index.mu.Lock()
 			value, ok := index.sessions[index.seal.slot("local\x00x")]
 			lateBefore := ok && value.createdAt.After(cutoff)
@@ -871,6 +874,8 @@ func TestTakeCreatedByIsOneStep(t *testing.T) {
 				takenLate.Store(true)
 			}
 		}()
+		// Both begin together.
+		close(start)
 		wg.Wait()
 		if takenLate.Load() {
 			t.Fatal("a session created after the cut-off was taken")
@@ -919,5 +924,25 @@ func TestSharedSignalsNothingEndedCallsNoCallback(t *testing.T) {
 	}
 	if receiver.forgetCreatedBy("L-never", time.Time{}) {
 		t.Fatal("a session that is not held was reported removed")
+	}
+}
+
+// A session slot that does not open is removed when an event ends it, and
+// is not reported as ended.
+func TestForgetCreatedByDoesNotReportASlotThatDoesNotOpen(t *testing.T) {
+	receiver, err := NewSignalsReceiver(ReceiverOptions{Transmitter: "http://127.0.0.1:1", Log: quietLog{}, OnEndSessions: func([]string, *SignalEvent) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.Track("L-bad", loginOf("alice", "IDP-bad"), nil)
+	receiver.index.mu.Lock()
+	box := receiver.index.sessions[receiver.index.seal.slot("local\x00L-bad")].box
+	box[len(box)-1] ^= 0xff
+	receiver.index.mu.Unlock()
+	if receiver.forgetCreatedBy("L-bad", time.Now().UTC()) {
+		t.Fatal("a slot that does not open was reported as ended")
+	}
+	if receiver.index.Contains("L-bad") {
+		t.Fatal("a slot that does not open was kept")
 	}
 }

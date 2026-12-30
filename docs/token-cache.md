@@ -22,7 +22,7 @@ A SAML service provider holds no access or refresh token: `Acs` returns the veri
 
 **Lifetimes and revocation.** The lookups an event uses (`ByPerson`, `ByEmail`, `ByIdPSession`) honour only a record's `ExpiresAt`, never the idle timeout or absolute lifetime, so a session the application still holds is found and ended by a revocation even after the index stopped answering `Contains` for it. The checks are at the read; there are no timers.
 
-A sealed record that does not open is dropped and is not found.
+A sealed record that does not open is dropped and is not found; an event that names it removes it and does not report it as ended.
 
 Adding a local id that is already in the index is a new sign-in: the record takes a fresh absolute lifetime and the newest place in the order.
 
