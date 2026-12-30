@@ -638,11 +638,12 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	// A SET ends only sessions created by the time of its event: the
 	// earlier of its iat and its arrival, and a minute of skew. A sign-in
 	// after the event is not one it names.
-	cutoff := time.Now().UTC().Add(revocationSkew)
-	if at, ok := numberOf(payload["iat"]); ok && at > 0 {
-		if byIat := time.Unix(int64(at), 0).UTC().Add(revocationSkew); byIat.Before(cutoff) {
-			cutoff = byIat
-		}
+	// The iat is used only when it is before the arrival, compared as a
+	// number before any conversion, so an iat out of range cannot wrap.
+	arrival := time.Now().UTC()
+	cutoff := arrival.Add(revocationSkew)
+	if at, ok := numberOf(payload["iat"]); ok && at > 0 && at < float64(arrival.Unix()) {
+		cutoff = time.Unix(int64(at), 0).UTC().Add(revocationSkew)
 	}
 	for eventType, rawBody := range events {
 		body, _ := rawBody.(map[string]any)
@@ -676,9 +677,18 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 		if ends {
 			// The library's own removals come first, so a callback that
 			// fails or panics cannot leave a session the event ended.
+			// Each is taken only if it is still a session created by the
+			// cut-off, checked under the index lock as it is taken.
+			ended := make([]string, 0, len(sessions))
 			for _, localID := range sessions {
-				r.forget(localID)
+				if r.forgetCreatedBy(localID, cutoff) {
+					ended = append(ended, localID)
+				}
 			}
+			sessions = ended
+			event.Sessions = ended
+			ends = len(ended) > 0
+			event.Ended = ends
 			r.callback("onEndSessions threw for "+eventType, jti, func() error {
 				return r.onEnd(sessions, event)
 			})
@@ -939,11 +949,21 @@ func (r *SignalsReceiver) queueApplicationSubject() {
 }
 
 func (r *SignalsReceiver) forget(localID string) {
+	r.forgetCreatedBy(localID, time.Time{})
+}
+
+// forgetCreatedBy is forget for a session created at or before cutoff
+// only (the zero time: any). It says false when the session held was
+// created after cutoff and was kept.
+func (r *SignalsReceiver) forgetCreatedBy(localID string, cutoff time.Time) bool {
 	r.trackMu.Lock()
 	defer r.trackMu.Unlock()
-	record := r.index.Take(localID)
+	record, later := r.index.TakeCreatedBy(localID, cutoff)
+	if later {
+		return false
+	}
 	if record == nil || !r.addSubjects {
-		return
+		return true
 	}
 	for _, item := range subjectIdentifiers(*record) {
 		var others []string
@@ -956,6 +976,7 @@ func (r *SignalsReceiver) forget(localID string) {
 			r.queueSubject(false, item.kind, item.value)
 		}
 	}
+	return true
 }
 
 func (r *SignalsReceiver) queueSubject(add bool, kind, value string) {

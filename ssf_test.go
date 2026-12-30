@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -780,5 +781,94 @@ func TestSharedSignalsRemovalsComeBeforeTheCallback(t *testing.T) {
 				t.Fatal("the SET was not acknowledged")
 			}
 		})
+	}
+}
+
+// An iat out of range (1e19) is not used: the cut-off is the arrival, so a
+// session from before it ends and one created later is kept.
+func TestSharedSignalsOutOfRangeIatFallsBackToArrival(t *testing.T) {
+	stub := startTransmitter(t)
+	defer stub.close()
+	var ended []string
+	receiver, err := NewSignalsReceiver(ReceiverOptions{
+		Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+		OnEndSessions: func(ids []string, _ *SignalEvent) error {
+			ended = append(ended, ids...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	now := time.Now().UTC()
+	for id, at := range map[string]time.Time{"L-before": now.Add(-10 * time.Minute), "L-later": now.Add(10 * time.Minute)} {
+		receiver.Track(id, loginOf("alice", "IDP-"+id), nil)
+		receiver.index.mu.Lock()
+		receiver.index.sessions[receiver.index.seal.slot("local\x00"+id)].createdAt = at
+		receiver.index.mu.Unlock()
+	}
+	subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+	putSet(stub, Event["account_disabled"], subject, map[string]any{"set_iat": 1e19}, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ended, ",") != "L-before" {
+		t.Fatalf("ended %v, want L-before", ended)
+	}
+	if !receiver.index.Contains("L-later") {
+		t.Fatal("a session created after the arrival was removed")
+	}
+}
+
+// TakeCreatedBy takes a session created by the cut-off and refuses one
+// created after it, checking and removing in one step.
+func TestTakeCreatedByIsOneStep(t *testing.T) {
+	index := NewMemorySessionIndex(0)
+	cutoff := time.Now().UTC()
+	set := func(id string, at time.Time) {
+		index.Add(TrackedFrom(id, loginOf("alice", "IDP-"+id), "", nil))
+		index.mu.Lock()
+		index.sessions[index.seal.slot("local\x00"+id)].createdAt = at
+		index.mu.Unlock()
+	}
+	set("early", cutoff.Add(-time.Minute))
+	set("late", cutoff.Add(time.Minute))
+	if record, later := index.TakeCreatedBy("early", cutoff); record == nil || later {
+		t.Fatal("an earlier session was not taken")
+	}
+	if record, later := index.TakeCreatedBy("late", cutoff); record != nil || !later || !index.Contains("late") {
+		t.Fatal("a later session was taken")
+	}
+	// Concurrently: a session re-tracked with a later creation time while
+	// it is being taken is either taken as the earlier one or kept as the
+	// later one, never taken as the later one.
+	for i := 0; i < 200; i++ {
+		set("x", cutoff.Add(-time.Minute))
+		var wg sync.WaitGroup
+		var takenLate atomic.Bool
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			set("x", cutoff.Add(time.Minute))
+		}()
+		go func() {
+			defer wg.Done()
+			index.mu.Lock()
+			value, ok := index.sessions[index.seal.slot("local\x00x")]
+			lateBefore := ok && value.createdAt.After(cutoff)
+			index.mu.Unlock()
+			if record, _ := index.TakeCreatedBy("x", cutoff); record != nil && lateBefore {
+				takenLate.Store(true)
+			}
+		}()
+		wg.Wait()
+		if takenLate.Load() {
+			t.Fatal("a session created after the cut-off was taken")
+		}
+		index.Take("x")
 	}
 }
