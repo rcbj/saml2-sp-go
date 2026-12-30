@@ -8,18 +8,26 @@ import (
 	"time"
 )
 
-// MemoryReplayCache remembers which assertions have been accepted.
+// MemoryReplayCache remembers which assertions have been accepted, keyed by
+// an HMAC of the assertion id under a random key made with the cache, never
+// by the id itself.
 type MemoryReplayCache struct {
 	mu      sync.Mutex
 	entries map[string]int64
 	max     int
+	seal    *recordSealer
 }
 
 func NewMemoryReplayCache(maxEntries int) *MemoryReplayCache {
 	if maxEntries <= 0 {
 		maxEntries = 10000
 	}
-	return &MemoryReplayCache{entries: map[string]int64{}, max: maxEntries}
+	seal, err := newRecordSealer("saml-replay")
+	if err != nil {
+		// crypto/rand does not fail on any platform Go supports.
+		panic("saml: no random replay key: " + err.Error())
+	}
+	return &MemoryReplayCache{entries: map[string]int64{}, max: maxEntries, seal: seal}
 }
 
 // CheckAndRecord reports whether assertionID was already accepted.
@@ -27,7 +35,18 @@ func (c *MemoryReplayCache) CheckAndRecord(assertionID string, expiresAt time.Ti
 	now := time.Now().UTC().UnixMilli()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if until, ok := c.entries[assertionID]; ok && until > now {
+	if c.seal == nil {
+		seal, err := newRecordSealer("saml-replay")
+		if err != nil {
+			return false, errCode("replay", "the replay cache could not be keyed")
+		}
+		c.seal = seal
+		if c.entries == nil {
+			c.entries = map[string]int64{}
+		}
+	}
+	key := c.seal.slot(assertionID)
+	if until, ok := c.entries[key]; ok && until > now {
 		return true, nil
 	}
 	if len(c.entries) >= c.max {
@@ -40,6 +59,6 @@ func (c *MemoryReplayCache) CheckAndRecord(assertionID string, expiresAt time.Ti
 			return false, errCode("replay", "the replay cache holds "+itoa(c.max)+" live assertions and cannot record another")
 		}
 	}
-	c.entries[assertionID] = expiresAt.UTC().UnixMilli()
+	c.entries[key] = expiresAt.UTC().UnixMilli()
 	return false, nil
 }

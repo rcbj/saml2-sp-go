@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -212,11 +214,16 @@ func putSet(stub *txStub, eventType string, subID map[string]any, extra map[stri
 	}
 	jti := strings.TrimPrefix(newID(), "_")
 	event := map[string]any{"event_timestamp": 1}
+	iat := any(time.Now().Unix())
 	for k, v := range extra {
+		if k == "set_iat" {
+			iat = v
+			continue
+		}
 		event[k] = v
 	}
 	token := signJWS(map[string]any{
-		"iss": iss, "aud": aud, "jti": jti, "iat": 1, "sub_id": subID, "events": map[string]any{eventType: event},
+		"iss": iss, "aud": aud, "jti": jti, "iat": iat, "sub_id": subID, "events": map[string]any{eventType: event},
 	}, key, nil)
 	stub.mu.Lock()
 	stub.queue[jti] = token
@@ -573,5 +580,344 @@ func TestStopWaitsForAnInFlightPoll(t *testing.T) {
 	}
 	if err := <-started; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Only session-revoked is narrowed to the provider session a complex
+// subject names; an account-wide event with the same subject ends every
+// session of the person.
+func TestSharedSignalsAccountEventsEndEverySession(t *testing.T) {
+	cases := []struct {
+		event string
+		want  string
+	}{
+		{Event["session_revoked"], "L-a1"},
+		{Event["account_disabled"], "L-a1,L-a2"},
+		{Event["credential_compromise"], "L-a1,L-a2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.event[strings.LastIndex(tc.event, "/")+1:], func(t *testing.T) {
+			stub := startTransmitter(t)
+			defer stub.close()
+			var ended []string
+			receiver, err := NewSignalsReceiver(ReceiverOptions{
+				Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+				OnEndSessions: func(ids []string, _ *SignalEvent) error {
+					ended = append(ended, ids...)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
+			receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
+			receiver.Track("L-b1", loginOf("bob", "IDP-B1"), nil)
+			subject := map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}, "session": map[string]any{"format": "opaque", "id": "IDP-A1"}}
+			putSet(stub, tc.event, subject, map[string]any{"credential_type": "password"}, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			sort.Strings(ended)
+			if strings.Join(ended, ",") != tc.want {
+				t.Fatalf("ended %v, want %s", ended, tc.want)
+			}
+		})
+	}
+}
+
+// An account-wide event that names only a provider session ends every
+// session of the person filed under it; one whose sessions have no owner
+// ends only those; session-revoked ends only the one session.
+func TestSharedSignalsSessionOnlySubjectFindsTheOwner(t *testing.T) {
+	cases := []struct {
+		name, event, sid, want string
+	}{
+		{"account-disabled", Event["account_disabled"], "IDP-A1", "L-a1,L-a2"},
+		{"no-owner", Event["account_disabled"], "IDP-N", "L-n1,L-n2"},
+		{"session-revoked", Event["session_revoked"], "IDP-A1", "L-a1"},
+		{"mixed", Event["account_disabled"], "IDP-X", "L-c1,L-c2,L-x1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startTransmitter(t)
+			defer stub.close()
+			var ended []string
+			receiver, err := NewSignalsReceiver(ReceiverOptions{
+				Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+				OnEndSessions: func(ids []string, _ *SignalEvent) error {
+					ended = append(ended, ids...)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
+			receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
+			receiver.Track("L-b1", loginOf("bob", "IDP-B1"), nil)
+			receiver.Track("L-n1", &SamlLogin{SessionIndex: "IDP-N"}, nil)
+			receiver.Track("L-n2", &SamlLogin{SessionIndex: "IDP-N"}, nil)
+			receiver.Track("L-n3", &SamlLogin{SessionIndex: "IDP-M"}, nil)
+			// One owned and one owner-less session under one sid: the
+			// owner's every session ends, and the owner-less one too.
+			receiver.Track("L-c1", loginOf("carol", "IDP-X"), nil)
+			receiver.Track("L-c2", loginOf("carol", "IDP-C2"), nil)
+			receiver.Track("L-x1", &SamlLogin{SessionIndex: "IDP-X"}, nil)
+			subject := map[string]any{"format": "complex", "session": map[string]any{"format": "opaque", "id": tc.sid}}
+			putSet(stub, tc.event, subject, nil, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			sort.Strings(ended)
+			if strings.Join(ended, ",") != tc.want {
+				t.Fatalf("ended %v, want %s", ended, tc.want)
+			}
+		})
+	}
+}
+
+// A SET ends only sessions created by min(iat, arrival) + 60 s; a session
+// whose creation time is unknown counts as created before.
+func TestSharedSignalsEndOnlySessionsCreatedByTheEvent(t *testing.T) {
+	stub := startTransmitter(t)
+	defer stub.close()
+	var ended []string
+	receiver, err := NewSignalsReceiver(ReceiverOptions{
+		Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+		OnEndSessions: func(ids []string, _ *SignalEvent) error {
+			ended = append(ended, ids...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	iat := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	for id, at := range map[string]time.Time{
+		"L-30": iat.Add(30 * time.Second), "L-120": iat.Add(120 * time.Second), "L-unknown": {},
+	} {
+		receiver.Track(id, loginOf("alice", "IDP-"+id), nil)
+		receiver.index.mu.Lock()
+		receiver.index.sessions[receiver.index.seal.slot("local\x00"+id)].createdAt = at
+		receiver.index.mu.Unlock()
+	}
+	subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+	putSet(stub, Event["account_disabled"], subject, map[string]any{"set_iat": iat.Unix()}, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(ended)
+	if strings.Join(ended, ",") != "L-30,L-unknown" {
+		t.Fatalf("ended %v, want L-30,L-unknown", ended)
+	}
+	if !receiver.index.Contains("L-120") {
+		t.Fatal("a session created after the event was removed")
+	}
+}
+
+// The library's own removals run before onEndSessions: the callback finds
+// the sessions already gone, and one that panics or fails still leaves
+// them removed and the SET acknowledged.
+func TestSharedSignalsRemovalsComeBeforeTheCallback(t *testing.T) {
+	for _, mode := range []string{"observe", "panic", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			stub := startTransmitter(t)
+			defer stub.close()
+			var receiver *SignalsReceiver
+			stillTracked := -1
+			var err error
+			receiver, err = NewSignalsReceiver(ReceiverOptions{
+				Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+				OnEndSessions: func(ids []string, _ *SignalEvent) error {
+					stillTracked = 0
+					for _, id := range ids {
+						if receiver.index.Contains(id) {
+							stillTracked++
+						}
+					}
+					switch mode {
+					case "panic":
+						panic("the application failed")
+					case "error":
+						return fmt.Errorf("the application failed")
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
+			receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
+			subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+			jti := putSet(stub, Event["account_disabled"], subject, nil, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			if stillTracked != 0 {
+				t.Fatalf("the callback ran with %d sessions still tracked", stillTracked)
+			}
+			if receiver.index.Contains("L-a1") || receiver.index.Contains("L-a2") {
+				t.Fatal("a session was kept")
+			}
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			stub.mu.Lock()
+			acked := contains(stub.acked, jti)
+			stub.mu.Unlock()
+			if !acked {
+				t.Fatal("the SET was not acknowledged")
+			}
+		})
+	}
+}
+
+// An iat out of range (1e19) is not used: the cut-off is the arrival, so a
+// session from before it ends and one created later is kept.
+func TestSharedSignalsOutOfRangeIatFallsBackToArrival(t *testing.T) {
+	stub := startTransmitter(t)
+	defer stub.close()
+	var ended []string
+	receiver, err := NewSignalsReceiver(ReceiverOptions{
+		Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+		OnEndSessions: func(ids []string, _ *SignalEvent) error {
+			ended = append(ended, ids...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	now := time.Now().UTC()
+	for id, at := range map[string]time.Time{"L-before": now.Add(-10 * time.Minute), "L-later": now.Add(10 * time.Minute)} {
+		receiver.Track(id, loginOf("alice", "IDP-"+id), nil)
+		receiver.index.mu.Lock()
+		receiver.index.sessions[receiver.index.seal.slot("local\x00"+id)].createdAt = at
+		receiver.index.mu.Unlock()
+	}
+	subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+	putSet(stub, Event["account_disabled"], subject, map[string]any{"set_iat": 1e19}, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ended, ",") != "L-before" {
+		t.Fatalf("ended %v, want L-before", ended)
+	}
+	if !receiver.index.Contains("L-later") {
+		t.Fatal("a session created after the arrival was removed")
+	}
+}
+
+// TakeCreatedBy takes a session created by the cut-off and refuses one
+// created after it, checking and removing in one step.
+func TestTakeCreatedByIsOneStep(t *testing.T) {
+	index := NewMemorySessionIndex(0)
+	cutoff := time.Now().UTC()
+	set := func(id string, at time.Time) {
+		index.addAt(TrackedFrom(id, loginOf("alice", "IDP-"+id), "", nil), at)
+	}
+	set("early", cutoff.Add(-time.Minute))
+	set("late", cutoff.Add(time.Minute))
+	if record, held, later := index.TakeCreatedBy("early", cutoff); record == nil || !held || later {
+		t.Fatal("an earlier session was not taken")
+	}
+	if record, held, later := index.TakeCreatedBy("late", cutoff); record != nil || !held || !later || !index.Contains("late") {
+		t.Fatal("a later session was taken")
+	}
+	if record, held, later := index.TakeCreatedBy("never", cutoff); record != nil || held || later {
+		t.Fatal("a session that is not held was reported held")
+	}
+	// Concurrently: a session re-tracked with a later creation time while
+	// it is being taken is either taken as the earlier one or kept as the
+	// later one, never taken as the later one.
+	for i := 0; i < 200; i++ {
+		set("x", cutoff.Add(-time.Minute))
+		var wg sync.WaitGroup
+		var takenLate atomic.Bool
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			set("x", cutoff.Add(time.Minute))
+		}()
+		go func() {
+			defer wg.Done()
+			index.mu.Lock()
+			value, ok := index.sessions[index.seal.slot("local\x00x")]
+			lateBefore := ok && value.createdAt.After(cutoff)
+			index.mu.Unlock()
+			if record, _, _ := index.TakeCreatedBy("x", cutoff); record != nil && lateBefore {
+				takenLate.Store(true)
+			}
+		}()
+		wg.Wait()
+		if takenLate.Load() {
+			t.Fatal("a session created after the cut-off was taken")
+		}
+		index.Take("x")
+	}
+}
+
+// When an event's sessions were all created after it (or are no longer
+// held), nothing is ended: onEndSessions is not called and the event is
+// not marked ended.
+func TestSharedSignalsNothingEndedCallsNoCallback(t *testing.T) {
+	stub := startTransmitter(t)
+	defer stub.close()
+	calls := 0
+	var seen []*SignalEvent
+	receiver, err := NewSignalsReceiver(ReceiverOptions{
+		Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+		OnEndSessions: func(ids []string, _ *SignalEvent) error {
+			calls++
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.On("*", func(event *SignalEvent) error {
+		seen = append(seen, event)
+		return nil
+	})
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	receiver.Track("L-new", loginOf("alice", "IDP-new"), nil)
+	subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+	putSet(stub, Event["account_disabled"], subject, map[string]any{"set_iat": time.Now().Add(-10 * time.Minute).Unix()}, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || len(seen) != 1 || seen[0].Ended || len(seen[0].Sessions) != 0 {
+		t.Fatalf("calls %d, seen %d, ended %v", calls, len(seen), len(seen) == 1 && seen[0].Ended)
+	}
+	if !receiver.index.Contains("L-new") {
+		t.Fatal("a session created after the event was removed")
+	}
+	if receiver.forgetCreatedBy("L-never", time.Time{}) {
+		t.Fatal("a session that is not held was reported removed")
 	}
 }
