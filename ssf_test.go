@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -618,6 +619,68 @@ func TestSharedSignalsAccountEventsEndEverySession(t *testing.T) {
 			sort.Strings(ended)
 			if strings.Join(ended, ",") != tc.want {
 				t.Fatalf("ended %v, want %s", ended, tc.want)
+			}
+		})
+	}
+}
+
+// The library's own removals run before onEndSessions: the callback finds
+// the sessions already gone, and one that panics or fails still leaves
+// them removed and the SET acknowledged.
+func TestSharedSignalsRemovalsComeBeforeTheCallback(t *testing.T) {
+	for _, mode := range []string{"observe", "panic", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			stub := startTransmitter(t)
+			defer stub.close()
+			var receiver *SignalsReceiver
+			stillTracked := -1
+			var err error
+			receiver, err = NewSignalsReceiver(ReceiverOptions{
+				Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+				OnEndSessions: func(ids []string, _ *SignalEvent) error {
+					stillTracked = 0
+					for _, id := range ids {
+						if receiver.index.Contains(id) {
+							stillTracked++
+						}
+					}
+					switch mode {
+					case "panic":
+						panic("the application failed")
+					case "error":
+						return fmt.Errorf("the application failed")
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
+			receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
+			subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+			jti := putSet(stub, Event["account_disabled"], subject, nil, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			if stillTracked != 0 {
+				t.Fatalf("the callback ran with %d sessions still tracked", stillTracked)
+			}
+			if receiver.index.Contains("L-a1") || receiver.index.Contains("L-a2") {
+				t.Fatal("a session was kept")
+			}
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			stub.mu.Lock()
+			acked := contains(stub.acked, jti)
+			stub.mu.Unlock()
+			if !acked {
+				t.Fatal("the SET was not acknowledged")
 			}
 		})
 	}

@@ -665,26 +665,39 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			Type: eventType, Payload: payloadBody, Subject: subject, JTI: jti, Sessions: sessions, Ended: ends, Iat: iat, Txn: txn,
 		}
 		if ends {
-			if err := r.onEnd(sessions, event); err != nil {
-				r.log.Error(fmt.Sprintf("ssf: onEndSessions threw for %s (SET %s is still acknowledged): %v", eventType, jti, err))
-				event.Ended = false
+			// The library's own removals come first, so a callback that
+			// fails or panics cannot leave a session the event ended.
+			for _, localID := range sessions {
+				r.forget(localID)
 			}
-			if event.Ended {
-				for _, localID := range sessions {
-					r.forget(localID)
-				}
-			}
+			r.callback("onEndSessions threw for "+eventType, jti, func() error {
+				return r.onEnd(sessions, event)
+			})
 		}
 		r.mu.Lock()
 		handlers := append(append([]func(*SignalEvent) error{}, r.handlers[eventType]...), r.handlers["*"]...)
 		r.mu.Unlock()
 		for _, handler := range handlers {
-			if err := handler(event); err != nil {
-				r.log.Error(fmt.Sprintf("ssf: a handler for %s threw (SET %s is still acknowledged): %v", eventType, jti, err))
-			}
+			r.callback("a handler for "+eventType+" threw", jti, func() error {
+				return handler(event)
+			})
 		}
 	}
 	return nil
+}
+
+// callback runs an application callback. An error or a panic is logged and
+// the SET is still acknowledged: what the library itself had to do for the
+// event is already done.
+func (r *SignalsReceiver) callback(what, jti string, run func() error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Error(fmt.Sprintf("ssf: %s, in a panic (SET %s is still acknowledged): %v", what, jti, recovered))
+		}
+	}()
+	if err := run(); err != nil {
+		r.log.Error(fmt.Sprintf("ssf: %s (SET %s is still acknowledged): %v", what, jti, err))
+	}
 }
 
 func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]string) []string {

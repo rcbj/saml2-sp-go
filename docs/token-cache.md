@@ -32,6 +32,7 @@ Adding a local id that is already in the index is a new sign-in: the record take
 * `Track` (`Add`) for a local id already held is a new sign-in: it starts a fresh absolute lifetime. An application that calls `Track` on every request therefore extends the absolute lifetime on every request; call it once, at the sign-in, for the lifetime to run from there.
 * Only CAEP `session-revoked` is narrowed to the provider session a subject names. Every other event (`account-disabled`, `credential-compromise`, `sessions-revoked`, …) ends all of the person's sessions, even when the subject is a `complex` one that also names a session.
 * At the bound, a record past its `ExpiresAt`, absolute lifetime or idle timeout goes before the oldest one still in force.
+* When an event ends sessions, the receiver takes them out of the index before it calls `OnEndSessions`. A callback that returns an error or panics is logged, and the SET is still acknowledged; the sessions stay ended.
 
 ## What does not apply, and why
 
@@ -39,6 +40,7 @@ Adding a local id that is already in the index is a new sign-in: the record take
 * **Refresh.** There is no token to refresh.
 * **Removal of cached tokens on Shared Signals events.** There are none; the receiver already ends the sessions the events name and takes them out of the index (`EndOn`). `credential-change` and `token-claims-change` are delivered to handlers and end nothing by default, as before; add them to `EndOn` to end sessions on them.
 * **DPoP.** It does not apply to SAML.
+* **Retrying a removal.** The receiver's removals are from an in-memory index and cannot fail, so a SET is never left unacknowledged for that reason.
 
 ## Redaction
 
