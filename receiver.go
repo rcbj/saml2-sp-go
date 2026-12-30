@@ -635,6 +635,16 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	if !ok || len(events) == 0 {
 		return errCode("validation", "the SET carries no events")
 	}
+	// A SET ends only sessions created by the time of its event: the
+	// earlier of its iat and its arrival, and a minute of skew. A sign-in
+	// after the event is not one it names.
+	// The iat is used only when it is before the arrival, compared as a
+	// number before any conversion, so an iat out of range cannot wrap.
+	arrival := time.Now().UTC()
+	cutoff := arrival.Add(revocationSkew)
+	if at, ok := numberOf(payload["iat"]); ok && at > 0 && at < float64(arrival.Unix()) {
+		cutoff = time.Unix(int64(at), 0).UTC().Add(revocationSkew)
+	}
 	for eventType, rawBody := range events {
 		body, _ := rawBody.(map[string]any)
 		var subjectSource any
@@ -644,7 +654,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			subjectSource = body["subject"]
 		}
 		subject := SubjectOf(subjectSource, issuer)
-		sessions := r.sessionsFor(eventType, subject)
+		sessions := r.index.createdBy(r.sessionsFor(eventType, subject), cutoff)
 		ends := r.endOn[eventType] && len(sessions) > 0
 		var iat any
 		switch typed := payload["iat"].(type) {
@@ -665,37 +675,102 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			Type: eventType, Payload: payloadBody, Subject: subject, JTI: jti, Sessions: sessions, Ended: ends, Iat: iat, Txn: txn,
 		}
 		if ends {
-			if err := r.onEnd(sessions, event); err != nil {
-				r.log.Error(fmt.Sprintf("ssf: onEndSessions threw for %s (SET %s is still acknowledged): %v", eventType, jti, err))
-				event.Ended = false
-			}
-			if event.Ended {
-				for _, localID := range sessions {
-					r.forget(localID)
+			// The library's own removals come first, so a callback that
+			// fails or panics cannot leave a session the event ended.
+			// Each is taken only if it is still a session created by the
+			// cut-off, checked under the index lock as it is taken.
+			ended := make([]string, 0, len(sessions))
+			for _, localID := range sessions {
+				if r.forgetCreatedBy(localID, cutoff) {
+					ended = append(ended, localID)
 				}
+			}
+			sessions = ended
+			event.Sessions = ended
+			ends = len(ended) > 0
+			event.Ended = ends
+			if ends {
+				r.callback("onEndSessions threw for "+eventType, jti, func() error {
+					return r.onEnd(sessions, event)
+				})
 			}
 		}
 		r.mu.Lock()
 		handlers := append(append([]func(*SignalEvent) error{}, r.handlers[eventType]...), r.handlers["*"]...)
 		r.mu.Unlock()
 		for _, handler := range handlers {
-			if err := handler(event); err != nil {
-				r.log.Error(fmt.Sprintf("ssf: a handler for %s threw (SET %s is still acknowledged): %v", eventType, jti, err))
-			}
+			r.callback("a handler for "+eventType+" threw", jti, func() error {
+				return handler(event)
+			})
 		}
 	}
 	return nil
+}
+
+// revocationSkew is how long after an event's time a session may have been
+// created and still be one the event ends.
+const revocationSkew = 60 * time.Second
+
+func numberOf(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return typed, true
+	case int:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	}
+	return 0, false
+}
+
+// callback runs an application callback. An error or a panic is logged and
+// the SET is still acknowledged: what the library itself had to do for the
+// event is already done.
+func (r *SignalsReceiver) callback(what, jti string, run func() error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Error(fmt.Sprintf("ssf: %s, in a panic (SET %s is still acknowledged): %v", what, jti, recovered))
+		}
+	}()
+	if err := run(); err != nil {
+		r.log.Error(fmt.Sprintf("ssf: %s (SET %s is still acknowledged): %v", what, jti, err))
+	}
 }
 
 func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]string) []string {
 	if eventType == Event["verification"] || eventType == Event["stream_updated"] {
 		return nil
 	}
-	if subject["idp_session"] != "" {
-		found := r.index.ByIdPSession(subject["idp_session"])
-		if len(found) > 0 || eventType == Event["session_revoked"] {
-			return found
+	// Only CAEP session-revoked is about one provider session. Every other
+	// event is about the person, and ends all of their sessions even when
+	// the subject also names one; the session is used for those only when
+	// the subject names nothing else.
+	if subject["idp_session"] != "" && eventType == Event["session_revoked"] {
+		return r.index.ByIdPSession(subject["idp_session"])
+	}
+	if subject["idp_session"] != "" && subject["person"] == "" && subject["email"] == "" {
+		// An account-wide event that names only a provider session ends
+		// every session of the people whose sessions are filed under it,
+		// plus the provider session's own (those with no owner).
+		persons, emails := r.index.ownersOfIdPSession(subject["idp_session"])
+		seen := map[string]bool{}
+		var out []string
+		add := func(ids []string) {
+			for _, id := range ids {
+				if !seen[id] {
+					seen[id] = true
+					out = append(out, id)
+				}
+			}
 		}
+		for _, person := range persons {
+			add(r.index.ByPerson(person))
+		}
+		for _, email := range emails {
+			add(r.index.ByEmail(email))
+		}
+		add(r.index.ByIdPSession(subject["idp_session"]))
+		return out
 	}
 	if subject["person"] != "" {
 		return r.index.ByPerson(subject["person"])
@@ -874,11 +949,27 @@ func (r *SignalsReceiver) queueApplicationSubject() {
 }
 
 func (r *SignalsReceiver) forget(localID string) {
+	r.forgetCreatedBy(localID, time.Time{})
+}
+
+// forgetCreatedBy is forget for a session created at or before cutoff
+// only (the zero time: any). It says whether a session held was removed:
+// false when none was held, the one held was created after cutoff, or its
+// slot did not open (it is removed, and is not reported as ended).
+func (r *SignalsReceiver) forgetCreatedBy(localID string, cutoff time.Time) bool {
 	r.trackMu.Lock()
 	defer r.trackMu.Unlock()
-	record := r.index.Take(localID)
-	if record == nil || !r.addSubjects {
-		return
+	record, held, later := r.index.TakeCreatedBy(localID, cutoff)
+	if !held || later {
+		return false
+	}
+	if record == nil {
+		// Held, but its slot did not open: removed, not one this event
+		// is reported to have ended.
+		return false
+	}
+	if !r.addSubjects {
+		return true
 	}
 	for _, item := range subjectIdentifiers(*record) {
 		var others []string
@@ -891,6 +982,7 @@ func (r *SignalsReceiver) forget(localID string) {
 			r.queueSubject(false, item.kind, item.value)
 		}
 	}
+	return true
 }
 
 func (r *SignalsReceiver) queueSubject(add bool, kind, value string) {

@@ -17,12 +17,10 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/hkdf"
 	"crypto/mlkem"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -435,7 +433,11 @@ func xmlDecrypt(container *etree.Element, opts xmlDecryptOptions) ([]byte, error
 			if err != nil {
 				continue
 			}
-			plain, err := xencOpen(spec, contentKey, ciphertext)
+			if len(contentKey) != spec.keyLen {
+				continue
+			}
+			// crewjam/saml/xmlenc decrypts the content (xmlprovider.go).
+			plain, err := xmlOpenContent(cipherURI, contentKey, ciphertext)
 			if err == nil {
 				return plain, nil
 			}
@@ -479,22 +481,20 @@ func xencContentKey(encryptedKey *etree.Element, key *xmlDecryptKey, cipherURI s
 // MGF1 hash from xenc11:MGF for xmlenc11#rsa-oaep (default SHA-1; always
 // SHA-1 for rsa-oaep-mgf1p), each independent of the other.
 func xencOAEP(encryptedKey, method *etree.Element, alg string, key *xmlDecryptKey, keyLen int) ([]byte, error) {
-	digest := crypto.SHA1
+	digestURI := "http://www.w3.org/2000/09/xmldsig#sha1"
 	if dm := xencChild(method, xencDsigNS, "DigestMethod"); dm != nil {
-		found, ok := xencDigests[xencAlgorithm(dm)]
-		if !ok {
+		if _, ok := xencDigests[xencAlgorithm(dm)]; !ok {
 			return nil, xencRefuse("the OAEP digest %s is not accepted", orNoneText(xencAlgorithm(dm)))
 		}
-		digest = found
+		digestURI = xencAlgorithm(dm)
 	}
-	mgf := crypto.SHA1
+	mgfURI := "http://www.w3.org/2009/xmlenc11#mgf1sha1"
 	if alg == xencRSAOAEP11 {
 		if m := xencChild(method, xenc11NS, "MGF"); m != nil {
-			found, ok := xencMGFs[xencAlgorithm(m)]
-			if !ok {
+			if _, ok := xencMGFs[xencAlgorithm(m)]; !ok {
 				return nil, xencRefuse("the OAEP mask generation function %s is not accepted", orNoneText(xencAlgorithm(m)))
 			}
-			mgf = found
+			mgfURI = xencAlgorithm(m)
 		}
 	}
 	var label []byte
@@ -509,7 +509,8 @@ func xencOAEP(encryptedKey, method *etree.Element, alg string, key *xmlDecryptKe
 	if err != nil {
 		return nil, errXMLDecrypt
 	}
-	plain, err := key.rsa.Decrypt(rand.Reader, wrapped, &rsa.OAEPOptions{Hash: digest, MGFHash: mgf, Label: label})
+	// crewjam/saml/xmlenc unwraps it (xmlprovider.go).
+	plain, err := xmlUnwrapOAEP(key, digestURI, mgfURI, label, wrapped)
 	if err != nil || len(plain) != keyLen {
 		return nil, errXMLDecrypt
 	}
@@ -681,41 +682,4 @@ func xencKeyUnwrap(kek, wrapped []byte) ([]byte, error) {
 		return nil, errXMLDecrypt
 	}
 	return r, nil
-}
-
-// xencOpen decrypts the content: GCM is IV(12) || ciphertext || tag(16);
-// CBC is IV(16) || ciphertext, and only the last octet of the padding (its
-// length, 1 to 16) is defined (XML Encryption 1.1 section 5.2).
-func xencOpen(spec xencCipher, contentKey, blob []byte) ([]byte, error) {
-	if len(contentKey) != spec.keyLen {
-		return nil, errXMLDecrypt
-	}
-	block, err := aes.NewCipher(contentKey)
-	if err != nil {
-		return nil, errXMLDecrypt
-	}
-	if spec.gcm {
-		if len(blob) < 12+16 {
-			return nil, errXMLDecrypt
-		}
-		gcm, err := cipher.NewGCM(block)
-		if err != nil {
-			return nil, errXMLDecrypt
-		}
-		plain, err := gcm.Open(nil, blob[:12], blob[12:], nil)
-		if err != nil {
-			return nil, errXMLDecrypt
-		}
-		return plain, nil
-	}
-	if len(blob) < 32 || len(blob)%16 != 0 {
-		return nil, errXMLDecrypt
-	}
-	plain := make([]byte, len(blob)-16)
-	cipher.NewCBCDecrypter(block, blob[:16]).CryptBlocks(plain, blob[16:])
-	pad := int(plain[len(plain)-1])
-	if pad < 1 || pad > 16 {
-		return nil, errXMLDecrypt
-	}
-	return plain[:len(plain)-pad], nil
 }
