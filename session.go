@@ -419,6 +419,49 @@ func (s *MemorySessionIndex) ByIdPSession(idpSession string) []string {
 	return s.findLocked(s.byIdP, s.lookupKey("idp", idpSession))
 }
 
+// ownersOfIdPSession are the people (by person, else by address) whose
+// sessions are filed under a provider session.
+func (s *MemorySessionIndex) ownersOfIdPSession(idpSession string) (persons, emails []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[string]bool{}
+	for slot := range s.byIdP[s.lookupKey("idp", idpSession)] {
+		value, ok := s.sessions[slot]
+		if !ok {
+			continue
+		}
+		record, err := s.seal.open(slot, value.box)
+		if err != nil {
+			continue
+		}
+		switch {
+		case record.Person != "" && !seen["p\x00"+record.Person]:
+			seen["p\x00"+record.Person] = true
+			persons = append(persons, record.Person)
+		case record.Person == "" && record.Email != "" && !seen["e\x00"+record.Email]:
+			seen["e\x00"+record.Email] = true
+			emails = append(emails, record.Email)
+		}
+	}
+	return persons, emails
+}
+
+// createdBy keeps the local ids of sessions created at or before cutoff. A
+// session whose creation time is not known counts as created before.
+func (s *MemorySessionIndex) createdBy(localIDs []string, cutoff time.Time) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, id := range localIDs {
+		value, ok := s.sessions[s.seal.slot("local\x00"+id)]
+		if ok && !value.createdAt.IsZero() && value.createdAt.After(cutoff) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
 // TrackedFrom builds the index record for a SAML login.
 func TrackedFrom(localID string, login *SamlLogin, subjectAttribute string, expiresAt *time.Time) SessionRecord {
 	attribute := subjectAttribute

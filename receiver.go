@@ -635,6 +635,15 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	if !ok || len(events) == 0 {
 		return errCode("validation", "the SET carries no events")
 	}
+	// A SET ends only sessions created by the time of its event: the
+	// earlier of its iat and its arrival, and a minute of skew. A sign-in
+	// after the event is not one it names.
+	cutoff := time.Now().UTC().Add(revocationSkew)
+	if at, ok := numberOf(payload["iat"]); ok && at > 0 {
+		if byIat := time.Unix(int64(at), 0).UTC().Add(revocationSkew); byIat.Before(cutoff) {
+			cutoff = byIat
+		}
+	}
 	for eventType, rawBody := range events {
 		body, _ := rawBody.(map[string]any)
 		var subjectSource any
@@ -644,7 +653,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			subjectSource = body["subject"]
 		}
 		subject := SubjectOf(subjectSource, issuer)
-		sessions := r.sessionsFor(eventType, subject)
+		sessions := r.index.createdBy(r.sessionsFor(eventType, subject), cutoff)
 		ends := r.endOn[eventType] && len(sessions) > 0
 		var iat any
 		switch typed := payload["iat"].(type) {
@@ -686,6 +695,22 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	return nil
 }
 
+// revocationSkew is how long after an event's time a session may have been
+// created and still be one the event ends.
+const revocationSkew = 60 * time.Second
+
+func numberOf(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return typed, true
+	case int:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	}
+	return 0, false
+}
+
 // callback runs an application callback. An error or a panic is logged and
 // the SET is still acknowledged: what the library itself had to do for the
 // event is already done.
@@ -708,11 +733,34 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	// event is about the person, and ends all of their sessions even when
 	// the subject also names one; the session is used for those only when
 	// the subject names nothing else.
-	if subject["idp_session"] != "" && (eventType == Event["session_revoked"] || (subject["person"] == "" && subject["email"] == "")) {
-		found := r.index.ByIdPSession(subject["idp_session"])
-		if len(found) > 0 || eventType == Event["session_revoked"] {
-			return found
+	if subject["idp_session"] != "" && eventType == Event["session_revoked"] {
+		return r.index.ByIdPSession(subject["idp_session"])
+	}
+	if subject["idp_session"] != "" && subject["person"] == "" && subject["email"] == "" {
+		// An account-wide event that names only a provider session ends
+		// every session of the people whose sessions are filed under it;
+		// only when none has an owner, the provider session's own.
+		persons, emails := r.index.ownersOfIdPSession(subject["idp_session"])
+		if len(persons) == 0 && len(emails) == 0 {
+			return r.index.ByIdPSession(subject["idp_session"])
 		}
+		seen := map[string]bool{}
+		var out []string
+		add := func(ids []string) {
+			for _, id := range ids {
+				if !seen[id] {
+					seen[id] = true
+					out = append(out, id)
+				}
+			}
+		}
+		for _, person := range persons {
+			add(r.index.ByPerson(person))
+		}
+		for _, email := range emails {
+			add(r.index.ByEmail(email))
+		}
+		return out
 	}
 	if subject["person"] != "" {
 		return r.index.ByPerson(subject["person"])

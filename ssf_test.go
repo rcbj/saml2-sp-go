@@ -213,11 +213,16 @@ func putSet(stub *txStub, eventType string, subID map[string]any, extra map[stri
 	}
 	jti := strings.TrimPrefix(newID(), "_")
 	event := map[string]any{"event_timestamp": 1}
+	iat := any(time.Now().Unix())
 	for k, v := range extra {
+		if k == "set_iat" {
+			iat = v
+			continue
+		}
 		event[k] = v
 	}
 	token := signJWS(map[string]any{
-		"iss": iss, "aud": aud, "jti": jti, "iat": 1, "sub_id": subID, "events": map[string]any{eventType: event},
+		"iss": iss, "aud": aud, "jti": jti, "iat": iat, "sub_id": subID, "events": map[string]any{eventType: event},
 	}, key, nil)
 	stub.mu.Lock()
 	stub.queue[jti] = token
@@ -621,6 +626,98 @@ func TestSharedSignalsAccountEventsEndEverySession(t *testing.T) {
 				t.Fatalf("ended %v, want %s", ended, tc.want)
 			}
 		})
+	}
+}
+
+// An account-wide event that names only a provider session ends every
+// session of the person filed under it; one whose sessions have no owner
+// ends only those; session-revoked ends only the one session.
+func TestSharedSignalsSessionOnlySubjectFindsTheOwner(t *testing.T) {
+	cases := []struct {
+		name, event, sid, want string
+	}{
+		{"account-disabled", Event["account_disabled"], "IDP-A1", "L-a1,L-a2"},
+		{"no-owner", Event["account_disabled"], "IDP-N", "L-n1,L-n2"},
+		{"session-revoked", Event["session_revoked"], "IDP-A1", "L-a1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startTransmitter(t)
+			defer stub.close()
+			var ended []string
+			receiver, err := NewSignalsReceiver(ReceiverOptions{
+				Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+				OnEndSessions: func(ids []string, _ *SignalEvent) error {
+					ended = append(ended, ids...)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			receiver.Track("L-a1", loginOf("alice", "IDP-A1"), nil)
+			receiver.Track("L-a2", loginOf("alice", "IDP-A2"), nil)
+			receiver.Track("L-b1", loginOf("bob", "IDP-B1"), nil)
+			receiver.Track("L-n1", &SamlLogin{SessionIndex: "IDP-N"}, nil)
+			receiver.Track("L-n2", &SamlLogin{SessionIndex: "IDP-N"}, nil)
+			receiver.Track("L-n3", &SamlLogin{SessionIndex: "IDP-M"}, nil)
+			subject := map[string]any{"format": "complex", "session": map[string]any{"format": "opaque", "id": tc.sid}}
+			putSet(stub, tc.event, subject, nil, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			sort.Strings(ended)
+			if strings.Join(ended, ",") != tc.want {
+				t.Fatalf("ended %v, want %s", ended, tc.want)
+			}
+		})
+	}
+}
+
+// A SET ends only sessions created by min(iat, arrival) + 60 s; a session
+// whose creation time is unknown counts as created before.
+func TestSharedSignalsEndOnlySessionsCreatedByTheEvent(t *testing.T) {
+	stub := startTransmitter(t)
+	defer stub.close()
+	var ended []string
+	receiver, err := NewSignalsReceiver(ReceiverOptions{
+		Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+		OnEndSessions: func(ids []string, _ *SignalEvent) error {
+			ended = append(ended, ids...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	iat := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	for id, at := range map[string]time.Time{
+		"L-30": iat.Add(30 * time.Second), "L-120": iat.Add(120 * time.Second), "L-unknown": {},
+	} {
+		receiver.Track(id, loginOf("alice", "IDP-"+id), nil)
+		receiver.index.mu.Lock()
+		receiver.index.sessions[receiver.index.seal.slot("local\x00"+id)].createdAt = at
+		receiver.index.mu.Unlock()
+	}
+	subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+	putSet(stub, Event["account_disabled"], subject, map[string]any{"set_iat": iat.Unix()}, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(ended)
+	if strings.Join(ended, ",") != "L-30,L-unknown" {
+		t.Fatalf("ended %v, want L-30,L-unknown", ended)
+	}
+	if !receiver.index.Contains("L-120") {
+		t.Fatal("a session created after the event was removed")
 	}
 }
 
