@@ -283,3 +283,27 @@ func TestSessionIndexBoundTakesIdleFirst(t *testing.T) {
 		t.Fatalf("%d records held over a bound of 3", len(got))
 	}
 }
+
+// A sign-out never fails on a record that does not open: Remove and Take
+// delete the slot and its lookup keys without decrypting it.
+func TestRemoveDeletesARecordThatDoesNotOpen(t *testing.T) {
+	index := NewMemorySessionIndex(0)
+	index.Add(SessionRecord{LocalID: "cookie-a", Person: "urn:uuid:alice", Email: "alice@example.com", IdPSession: "idp-a"})
+	index.Add(SessionRecord{LocalID: "cookie-b", Person: "urn:uuid:bob", Email: "bob@example.com", IdPSession: "idp-b"})
+	index.mu.Lock()
+	for _, record := range index.sessions {
+		for i := range record.box {
+			record.box[i] ^= 0xff
+		}
+	}
+	index.mu.Unlock()
+	index.Remove("cookie-a")
+	if got := index.Take("cookie-b"); got != nil {
+		t.Fatal("a record that does not open was given back")
+	}
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if len(index.sessions) != 0 || len(index.byPerson) != 0 || len(index.byEmail) != 0 || len(index.byIdP) != 0 {
+		t.Fatalf("left %d records and %d/%d/%d lookup keys", len(index.sessions), len(index.byPerson), len(index.byEmail), len(index.byIdP))
+	}
+}
