@@ -205,6 +205,11 @@ func (s *MemorySessionIndex) lookupKey(kind, value string) string {
 }
 
 func (s *MemorySessionIndex) Add(session SessionRecord) {
+	s.addAt(session, time.Now().UTC())
+}
+
+// addAt is Add with the creation time given, set in the same step.
+func (s *MemorySessionIndex) addAt(session SessionRecord, createdAt time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	slot := s.seal.slot("local\x00" + session.LocalID)
@@ -246,15 +251,14 @@ func (s *MemorySessionIndex) Add(session SessionRecord) {
 		// Sealing fails only if crypto/rand does; the record is not kept.
 		return
 	}
-	now := time.Now().UTC()
 	record := &sealedRecord{
 		box:       box,
 		person:    s.lookupKey("person", session.Person),
 		email:     s.lookupKey("email", session.Email),
 		idp:       s.lookupKey("idp", session.IdPSession),
 		expiresAt: session.ExpiresAt,
-		createdAt: now,
-		lastUsed:  now,
+		createdAt: createdAt,
+		lastUsed:  createdAt,
 	}
 	// A local id added again is a new sign-in: it takes a fresh lifetime
 	// and the newest place in the order, and what was filed for the old
@@ -346,7 +350,7 @@ func (s *MemorySessionIndex) Contains(localID string) bool {
 
 // Take removes a session even when it has expired.
 func (s *MemorySessionIndex) Take(localID string) *SessionRecord {
-	record, _ := s.TakeCreatedBy(localID, time.Time{})
+	record, _, _ := s.TakeCreatedBy(localID, time.Time{})
 	return record
 }
 
@@ -355,25 +359,27 @@ func (s *MemorySessionIndex) Take(localID string) *SessionRecord {
 // session whose creation time is not known counts as created before. The
 // check and the removal are one step under the index lock, so a session
 // tracked again meanwhile with a later creation time is never taken.
-// later says the session is held and was created after cutoff.
-func (s *MemorySessionIndex) TakeCreatedBy(localID string, cutoff time.Time) (record *SessionRecord, later bool) {
+// held says a session was held under localID (and, unless later, was
+// removed); later says it was created after cutoff and was kept.
+func (s *MemorySessionIndex) TakeCreatedBy(localID string, cutoff time.Time) (record *SessionRecord, held bool, later bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	slot := s.seal.slot("local\x00" + localID)
 	value, ok := s.sessions[slot]
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	if !cutoff.IsZero() && !value.createdAt.IsZero() && value.createdAt.After(cutoff) {
-		return nil, true
+		return nil, true, true
 	}
 	record, err := s.seal.open(slot, value.box)
 	s.dropLocked(slot)
 	if err != nil {
-		return nil, false
+		// Held, and removed, though it did not open.
+		return nil, true, false
 	}
 	record.ExpiresAt = value.expiresAt
-	return record, false
+	return record, true, false
 }
 
 // findLocked opens the records filed under key, oldest first, dropping the

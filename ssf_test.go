@@ -640,6 +640,7 @@ func TestSharedSignalsSessionOnlySubjectFindsTheOwner(t *testing.T) {
 		{"account-disabled", Event["account_disabled"], "IDP-A1", "L-a1,L-a2"},
 		{"no-owner", Event["account_disabled"], "IDP-N", "L-n1,L-n2"},
 		{"session-revoked", Event["session_revoked"], "IDP-A1", "L-a1"},
+		{"mixed", Event["account_disabled"], "IDP-X", "L-c1,L-c2,L-x1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -666,6 +667,11 @@ func TestSharedSignalsSessionOnlySubjectFindsTheOwner(t *testing.T) {
 			receiver.Track("L-n1", &SamlLogin{SessionIndex: "IDP-N"}, nil)
 			receiver.Track("L-n2", &SamlLogin{SessionIndex: "IDP-N"}, nil)
 			receiver.Track("L-n3", &SamlLogin{SessionIndex: "IDP-M"}, nil)
+			// One owned and one owner-less session under one sid: the
+			// owner's every session ends, and the owner-less one too.
+			receiver.Track("L-c1", loginOf("carol", "IDP-X"), nil)
+			receiver.Track("L-c2", loginOf("carol", "IDP-C2"), nil)
+			receiver.Track("L-x1", &SamlLogin{SessionIndex: "IDP-X"}, nil)
 			subject := map[string]any{"format": "complex", "session": map[string]any{"format": "opaque", "id": tc.sid}}
 			putSet(stub, tc.event, subject, nil, nil, "", "")
 			if _, err := receiver.PollOnce(); err != nil {
@@ -830,18 +836,18 @@ func TestTakeCreatedByIsOneStep(t *testing.T) {
 	index := NewMemorySessionIndex(0)
 	cutoff := time.Now().UTC()
 	set := func(id string, at time.Time) {
-		index.Add(TrackedFrom(id, loginOf("alice", "IDP-"+id), "", nil))
-		index.mu.Lock()
-		index.sessions[index.seal.slot("local\x00"+id)].createdAt = at
-		index.mu.Unlock()
+		index.addAt(TrackedFrom(id, loginOf("alice", "IDP-"+id), "", nil), at)
 	}
 	set("early", cutoff.Add(-time.Minute))
 	set("late", cutoff.Add(time.Minute))
-	if record, later := index.TakeCreatedBy("early", cutoff); record == nil || later {
+	if record, held, later := index.TakeCreatedBy("early", cutoff); record == nil || !held || later {
 		t.Fatal("an earlier session was not taken")
 	}
-	if record, later := index.TakeCreatedBy("late", cutoff); record != nil || !later || !index.Contains("late") {
+	if record, held, later := index.TakeCreatedBy("late", cutoff); record != nil || !held || !later || !index.Contains("late") {
 		t.Fatal("a later session was taken")
+	}
+	if record, held, later := index.TakeCreatedBy("never", cutoff); record != nil || held || later {
+		t.Fatal("a session that is not held was reported held")
 	}
 	// Concurrently: a session re-tracked with a later creation time while
 	// it is being taken is either taken as the earlier one or kept as the
@@ -861,7 +867,7 @@ func TestTakeCreatedByIsOneStep(t *testing.T) {
 			value, ok := index.sessions[index.seal.slot("local\x00x")]
 			lateBefore := ok && value.createdAt.After(cutoff)
 			index.mu.Unlock()
-			if record, _ := index.TakeCreatedBy("x", cutoff); record != nil && lateBefore {
+			if record, _, _ := index.TakeCreatedBy("x", cutoff); record != nil && lateBefore {
 				takenLate.Store(true)
 			}
 		}()
@@ -870,5 +876,48 @@ func TestTakeCreatedByIsOneStep(t *testing.T) {
 			t.Fatal("a session created after the cut-off was taken")
 		}
 		index.Take("x")
+	}
+}
+
+// When an event's sessions were all created after it (or are no longer
+// held), nothing is ended: onEndSessions is not called and the event is
+// not marked ended.
+func TestSharedSignalsNothingEndedCallsNoCallback(t *testing.T) {
+	stub := startTransmitter(t)
+	defer stub.close()
+	calls := 0
+	var seen []*SignalEvent
+	receiver, err := NewSignalsReceiver(ReceiverOptions{
+		Transmitter: stub.url, PollIntervalMS: 60000, Log: quietLog{},
+		OnEndSessions: func(ids []string, _ *SignalEvent) error {
+			calls++
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.On("*", func(event *SignalEvent) error {
+		seen = append(seen, event)
+		return nil
+	})
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	receiver.Track("L-new", loginOf("alice", "IDP-new"), nil)
+	subject := map[string]any{"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}
+	putSet(stub, Event["account_disabled"], subject, map[string]any{"set_iat": time.Now().Add(-10 * time.Minute).Unix()}, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || len(seen) != 1 || seen[0].Ended || len(seen[0].Sessions) != 0 {
+		t.Fatalf("calls %d, seen %d, ended %v", calls, len(seen), len(seen) == 1 && seen[0].Ended)
+	}
+	if !receiver.index.Contains("L-new") {
+		t.Fatal("a session created after the event was removed")
+	}
+	if receiver.forgetCreatedBy("L-never", time.Time{}) {
+		t.Fatal("a session that is not held was reported removed")
 	}
 }

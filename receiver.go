@@ -689,9 +689,11 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			event.Sessions = ended
 			ends = len(ended) > 0
 			event.Ended = ends
-			r.callback("onEndSessions threw for "+eventType, jti, func() error {
-				return r.onEnd(sessions, event)
-			})
+			if ends {
+				r.callback("onEndSessions threw for "+eventType, jti, func() error {
+					return r.onEnd(sessions, event)
+				})
+			}
 		}
 		r.mu.Lock()
 		handlers := append(append([]func(*SignalEvent) error{}, r.handlers[eventType]...), r.handlers["*"]...)
@@ -748,12 +750,9 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	}
 	if subject["idp_session"] != "" && subject["person"] == "" && subject["email"] == "" {
 		// An account-wide event that names only a provider session ends
-		// every session of the people whose sessions are filed under it;
-		// only when none has an owner, the provider session's own.
+		// every session of the people whose sessions are filed under it,
+		// plus the provider session's own (those with no owner).
 		persons, emails := r.index.ownersOfIdPSession(subject["idp_session"])
-		if len(persons) == 0 && len(emails) == 0 {
-			return r.index.ByIdPSession(subject["idp_session"])
-		}
 		seen := map[string]bool{}
 		var out []string
 		add := func(ids []string) {
@@ -770,6 +769,7 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 		for _, email := range emails {
 			add(r.index.ByEmail(email))
 		}
+		add(r.index.ByIdPSession(subject["idp_session"]))
 		return out
 	}
 	if subject["person"] != "" {
@@ -953,13 +953,13 @@ func (r *SignalsReceiver) forget(localID string) {
 }
 
 // forgetCreatedBy is forget for a session created at or before cutoff
-// only (the zero time: any). It says false when the session held was
-// created after cutoff and was kept.
+// only (the zero time: any). It says whether a session held was removed:
+// false when none was held, or the one held was created after cutoff.
 func (r *SignalsReceiver) forgetCreatedBy(localID string, cutoff time.Time) bool {
 	r.trackMu.Lock()
 	defer r.trackMu.Unlock()
-	record, later := r.index.TakeCreatedBy(localID, cutoff)
-	if later {
+	record, held, later := r.index.TakeCreatedBy(localID, cutoff)
+	if !held || later {
 		return false
 	}
 	if record == nil || !r.addSubjects {
